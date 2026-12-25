@@ -22,15 +22,18 @@ namespace UCCP.Storage.SqlServer
         {
         }
 
-        /// <summary>The DDL statements executed by <see cref="InitializeAsync"/>, one batch each.</summary>
+        /// <summary>
+        /// The DDL statements executed by <see cref="InitializeAsync"/>, one batch each: the v2.0 tables followed by the
+        /// v2.1 context handle table.
+        /// </summary>
         public IReadOnlyList<string> GetStatements()
         {
-            return Statements.SchemaStatements;
+            return Statements.AllSchemaStatements;
         }
 
         public async Task InitializeAsync(CancellationToken cancellationToken = default(CancellationToken))
         {
-            foreach (var statement in Statements.SchemaStatements)
+            foreach (var statement in Statements.AllSchemaStatements)
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 await ExecuteAsync(statement, null, cancellationToken).ConfigureAwait(false);

@@ -122,6 +122,13 @@ namespace UCCP.Core.Contracts.Storage
     {
         public string Handle { get; set; }
         public string TenantId { get; set; }
+
+        /// <summary>
+        /// Optional actor identifier the handle is bound to (v2.1). Null for handles issued through the v2.0
+        /// <c>StoreContextAsync(tenantId, data, ttl)</c> API, which remain tenant-scoped only.
+        /// </summary>
+        public string OwnerId { get; set; }
+
         public object Data { get; set; }
         public DateTime CreatedUtc { get; set; } = DateTime.UtcNow;
         public DateTime ExpiresUtc { get; set; }

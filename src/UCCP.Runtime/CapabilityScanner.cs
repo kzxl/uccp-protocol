@@ -2,11 +2,13 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
+using System.Linq.Expressions;
 using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using Newtonsoft.Json.Serialization;
 using UCCP.Core.Contracts.Attributes;
 using UCCP.Core.Contracts.Context;
 using UCCP.Core.Contracts.Descriptors;
@@ -144,11 +146,15 @@ namespace UCCP.Runtime.Registry
             }
         }
 
+        /// <summary>Maximum nesting depth of generated DTO schemas. Deeper members are described as plain objects.</summary>
+        public const int MaxSchemaDepth = 8;
+
         private static JObject BuildInputSchema(MethodInfo method)
         {
             var properties = new JObject();
             var required = new JArray();
             bool acceptsRawPayload = false;
+            var builder = new SchemaBuilder();
 
             foreach (var parameter in method.GetParameters())
             {
@@ -161,7 +167,7 @@ namespace UCCP.Runtime.Registry
 
                 if (type == typeof(CancellationToken) || type == typeof(ExecutionContextData)) continue;
 
-                properties[parameter.Name] = DescribeType(type);
+                properties[parameter.Name] = builder.Describe(type, 0);
                 if (!parameter.IsOptional && !IsNullable(type)) required.Add(parameter.Name);
             }
 
@@ -173,6 +179,7 @@ namespace UCCP.Runtime.Registry
 
             if (required.Count > 0) schema["required"] = required;
             if (!acceptsRawPayload && properties.Count > 0) schema["additionalProperties"] = false;
+            if (builder.Definitions.Count > 0) schema["definitions"] = builder.Definitions;
             return schema;
         }
 
@@ -181,39 +188,191 @@ namespace UCCP.Runtime.Registry
             return Nullable.GetUnderlyingType(type) != null;
         }
 
-        private static JObject DescribeType(Type type)
+        /// <summary>
+        /// Generates JSON Schema for parameter types. Nested DTOs are expanded inline (using the same contract resolver
+        /// that binds payloads, so <c>[JsonProperty]</c> and <c>[JsonIgnore]</c> are honored). A type that references
+        /// itself (directly or indirectly) is emitted once under <c>definitions</c> and referenced with <c>$ref</c>;
+        /// expansion stops at <see cref="MaxSchemaDepth"/>.
+        /// </summary>
+        private sealed class SchemaBuilder
         {
-            var underlying = Nullable.GetUnderlyingType(type) ?? type;
+            private readonly IContractResolver _resolver = JsonSerializer.CreateDefault().ContractResolver;
+            private readonly HashSet<Type> _inProgress = new HashSet<Type>();
+            private readonly Dictionary<Type, string> _definitionNames = new Dictionary<Type, string>();
 
-            if (underlying == typeof(string) || underlying == typeof(Guid) || underlying == typeof(DateTime)
-                || underlying == typeof(DateTimeOffset) || underlying == typeof(TimeSpan) || underlying.IsEnum)
+            public JObject Definitions { get; } = new JObject();
+
+            public JObject Describe(Type type, int depth)
             {
-                var schema = new JObject { ["type"] = "string" };
-                if (underlying.IsEnum) schema["enum"] = new JArray(Enum.GetNames(underlying));
-                return schema;
+                var underlying = Nullable.GetUnderlyingType(type) ?? type;
+
+                if (underlying == typeof(string) || underlying == typeof(Guid) || underlying == typeof(DateTime)
+                    || underlying == typeof(DateTimeOffset) || underlying == typeof(TimeSpan) || underlying.IsEnum)
+                {
+                    var schema = new JObject { ["type"] = "string" };
+                    if (underlying.IsEnum) schema["enum"] = new JArray(Enum.GetNames(underlying));
+                    return schema;
+                }
+
+                if (underlying == typeof(bool)) return new JObject { ["type"] = "boolean" };
+
+                if (underlying == typeof(int) || underlying == typeof(long) || underlying == typeof(short)
+                    || underlying == typeof(byte) || underlying == typeof(uint) || underlying == typeof(ulong)
+                    || underlying == typeof(ushort) || underlying == typeof(sbyte))
+                {
+                    return new JObject { ["type"] = "integer" };
+                }
+
+                if (underlying == typeof(decimal) || underlying == typeof(double) || underlying == typeof(float))
+                {
+                    return new JObject { ["type"] = "number" };
+                }
+
+                if (typeof(JToken).IsAssignableFrom(underlying) || underlying == typeof(object))
+                {
+                    return underlying == typeof(JArray) ? new JObject { ["type"] = "array" } : new JObject { ["type"] = "object" };
+                }
+
+                if (typeof(IDictionary).IsAssignableFrom(underlying) || IsGenericDictionary(underlying))
+                {
+                    return new JObject { ["type"] = "object" };
+                }
+
+                if (typeof(IEnumerable).IsAssignableFrom(underlying))
+                {
+                    var array = new JObject { ["type"] = "array" };
+                    var elementType = GetElementType(underlying);
+                    if (elementType != null && depth < MaxSchemaDepth)
+                    {
+                        array["items"] = Describe(elementType, depth + 1);
+                    }
+
+                    return array;
+                }
+
+                return DescribeObject(underlying, depth);
             }
 
-            if (underlying == typeof(bool)) return new JObject { ["type"] = "boolean" };
-
-            if (underlying == typeof(int) || underlying == typeof(long) || underlying == typeof(short)
-                || underlying == typeof(byte) || underlying == typeof(uint) || underlying == typeof(ulong)
-                || underlying == typeof(ushort) || underlying == typeof(sbyte))
+            private JObject DescribeObject(Type type, int depth)
             {
-                return new JObject { ["type"] = "integer" };
+                JsonObjectContract contract;
+                try
+                {
+                    contract = _resolver.ResolveContract(type) as JsonObjectContract;
+                }
+                catch (Exception ex) when (ex is JsonException || ex is ArgumentException || ex is InvalidOperationException)
+                {
+                    contract = null;
+                }
+
+                if (contract == null || depth >= MaxSchemaDepth)
+                {
+                    return new JObject { ["type"] = "object" };
+                }
+
+                if (_inProgress.Contains(type))
+                {
+                    return new JObject { ["$ref"] = "#/definitions/" + EnsureDefinition(type, contract) };
+                }
+
+                return BuildObjectSchema(type, contract, depth);
             }
 
-            if (underlying == typeof(decimal) || underlying == typeof(double) || underlying == typeof(float))
+            private JObject BuildObjectSchema(Type type, JsonObjectContract contract, int depth)
             {
-                return new JObject { ["type"] = "number" };
+                _inProgress.Add(type);
+                try
+                {
+                    var properties = new JObject();
+                    var required = new JArray();
+
+                    foreach (var property in contract.Properties)
+                    {
+                        if (property.Ignored || (!property.Readable && !property.Writable) || property.PropertyType == null) continue;
+                        if (string.IsNullOrEmpty(property.PropertyName) || properties[property.PropertyName] != null) continue;
+
+                        properties[property.PropertyName] = Describe(property.PropertyType, depth + 1);
+
+                        var requirement = property.Required;
+                        if (requirement == Required.Always || requirement == Required.AllowNull)
+                        {
+                            required.Add(property.PropertyName);
+                        }
+                    }
+
+                    var schema = new JObject
+                    {
+                        ["type"] = "object",
+                        ["properties"] = properties
+                    };
+
+                    if (required.Count > 0) schema["required"] = required;
+                    return schema;
+                }
+                finally
+                {
+                    _inProgress.Remove(type);
+                }
             }
 
-            if (underlying != typeof(string) && typeof(IEnumerable).IsAssignableFrom(underlying)
-                && !typeof(IDictionary).IsAssignableFrom(underlying) && underlying != typeof(JObject))
+            private string EnsureDefinition(Type type, JsonObjectContract contract)
             {
-                return new JObject { ["type"] = "array" };
+                string name;
+                if (_definitionNames.TryGetValue(type, out name)) return name;
+
+                name = type.Name;
+                int suffix = 2;
+                while (_definitionNames.ContainsValue(name))
+                {
+                    name = type.Name + suffix.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    suffix++;
+                }
+
+                _definitionNames[type] = name;
+                Definitions[name] = new JObject { ["type"] = "object" };
+
+                // Build the definition from a fresh path so the self-reference resolves to this same entry.
+                var saved = new HashSet<Type>(_inProgress);
+                _inProgress.Clear();
+                try
+                {
+                    Definitions[name] = BuildObjectSchema(type, contract, 1);
+                }
+                finally
+                {
+                    _inProgress.Clear();
+                    _inProgress.UnionWith(saved);
+                }
+
+                return name;
             }
 
-            return new JObject { ["type"] = "object" };
+            private static bool IsGenericDictionary(Type type)
+            {
+                foreach (var candidate in new[] { type }.Concat(type.GetInterfaces()))
+                {
+                    if (!candidate.IsGenericType) continue;
+                    var definition = candidate.GetGenericTypeDefinition();
+                    if (definition == typeof(IDictionary<,>) || definition == typeof(IReadOnlyDictionary<,>)) return true;
+                }
+
+                return false;
+            }
+
+            private static Type GetElementType(Type type)
+            {
+                if (type.IsArray) return type.GetElementType();
+
+                foreach (var candidate in new[] { type }.Concat(type.GetInterfaces()))
+                {
+                    if (candidate.IsGenericType && candidate.GetGenericTypeDefinition() == typeof(IEnumerable<>))
+                    {
+                        return candidate.GetGenericArguments()[0];
+                    }
+                }
+
+                return null;
+            }
         }
 
         /// <summary>Executor that binds a JSON payload onto a method's parameters and normalizes its return value.</summary>
@@ -224,12 +383,83 @@ namespace UCCP.Runtime.Registry
             private readonly object _target;
             private readonly MethodInfo _method;
             private readonly ParameterInfo[] _parameters;
+            private readonly Func<object, object[], object> _invoker;
+            private readonly Func<Task, object> _taskResultGetter;
+            private readonly bool _returnsPlainTask;
 
             public MethodCapabilityExecutor(object target, MethodInfo method)
             {
                 _target = target;
                 _method = method;
                 _parameters = method.GetParameters();
+                _invoker = CompileInvoker(method, _parameters);
+                _returnsPlainTask = method.ReturnType == typeof(Task);
+                _taskResultGetter = CompileTaskResultGetter(method.ReturnType);
+            }
+
+            /// <summary>True when invocation uses a compiled delegate rather than <see cref="MethodBase.Invoke(object, object[])"/>.</summary>
+            internal bool UsesCompiledInvoker
+            {
+                get { return _invoker != null; }
+            }
+
+            /// <summary>
+            /// Compiles <c>(target, args) =&gt; (object)((TDeclaring)target).Method((T0)args[0], ...)</c> once per capability.
+            /// Returns null (reflection fallback) for by-ref parameters or when compilation is not possible.
+            /// </summary>
+            private static Func<object, object[], object> CompileInvoker(MethodInfo method, ParameterInfo[] parameters)
+            {
+                try
+                {
+                    if (parameters.Any(p => p.ParameterType.IsByRef) || method.ReturnType.IsByRef || method.DeclaringType == null)
+                    {
+                        return null;
+                    }
+
+                    var targetParameter = Expression.Parameter(typeof(object), "target");
+                    var argsParameter = Expression.Parameter(typeof(object[]), "args");
+
+                    var arguments = new Expression[parameters.Length];
+                    for (int i = 0; i < parameters.Length; i++)
+                    {
+                        var element = Expression.ArrayIndex(argsParameter, Expression.Constant(i));
+                        arguments[i] = Expression.Convert(element, parameters[i].ParameterType);
+                    }
+
+                    Expression call = method.IsStatic
+                        ? Expression.Call(method, arguments)
+                        : Expression.Call(Expression.Convert(targetParameter, method.DeclaringType), method, arguments);
+
+                    Expression body = method.ReturnType == typeof(void)
+                        ? (Expression)Expression.Block(call, Expression.Constant(null, typeof(object)))
+                        : Expression.Convert(call, typeof(object));
+
+                    return Expression.Lambda<Func<object, object[], object>>(body, targetParameter, argsParameter).Compile();
+                }
+                catch (Exception ex) when (ex is ArgumentException || ex is InvalidOperationException || ex is NotSupportedException)
+                {
+                    return null;
+                }
+            }
+
+            /// <summary>Compiles <c>task =&gt; (object)((Task&lt;T&gt;)task).Result</c> when the declared return type is <c>Task&lt;T&gt;</c>.</summary>
+            private static Func<Task, object> CompileTaskResultGetter(Type returnType)
+            {
+                if (returnType == null || !returnType.IsGenericType || returnType.GetGenericTypeDefinition() != typeof(Task<>))
+                {
+                    return null;
+                }
+
+                try
+                {
+                    var taskParameter = Expression.Parameter(typeof(Task), "task");
+                    var result = Expression.Property(Expression.Convert(taskParameter, returnType), "Result");
+                    return Expression.Lambda<Func<Task, object>>(Expression.Convert(result, typeof(object)), taskParameter).Compile();
+                }
+                catch (Exception ex) when (ex is ArgumentException || ex is InvalidOperationException || ex is NotSupportedException)
+                {
+                    return null;
+                }
             }
 
             public async Task<ExecutionResult> ExecuteAsync(JObject payload, ExecutionContextData context, CancellationToken cancellationToken)
@@ -249,21 +479,40 @@ namespace UCCP.Runtime.Registry
                 }
 
                 object returnValue;
-                try
+                if (_invoker != null)
                 {
-                    returnValue = _method.Invoke(_target, args);
+                    // Hot path: compiled delegate, exceptions surface directly without TargetInvocationException.
+                    returnValue = _invoker(_target, args);
                 }
-                catch (TargetInvocationException tie) when (tie.InnerException != null)
+                else
                 {
-                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(tie.InnerException).Throw();
-                    throw; // Unreachable; satisfies definite assignment.
+                    try
+                    {
+                        returnValue = _method.Invoke(_target, args);
+                    }
+                    catch (TargetInvocationException tie) when (tie.InnerException != null)
+                    {
+                        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(tie.InnerException).Throw();
+                        throw; // Unreachable; satisfies definite assignment.
+                    }
                 }
 
                 var task = returnValue as Task;
                 if (task != null)
                 {
                     await task.ConfigureAwait(false);
-                    returnValue = GetTaskResult(task);
+                    if (_returnsPlainTask)
+                    {
+                        returnValue = null;
+                    }
+                    else if (_taskResultGetter != null)
+                    {
+                        returnValue = _taskResultGetter(task);
+                    }
+                    else
+                    {
+                        returnValue = GetTaskResult(task);
+                    }
                 }
 
                 return ToExecutionResult(returnValue);
@@ -293,9 +542,7 @@ namespace UCCP.Runtime.Registry
                     {
                         if (parameter.IsOptional)
                         {
-                            args[i] = parameter.DefaultValue is DBNull || parameter.DefaultValue == Missing.Value
-                                ? GetDefault(type)
-                                : parameter.DefaultValue;
+                            args[i] = NormalizeDefault(type, parameter.DefaultValue);
                             continue;
                         }
 
@@ -326,6 +573,31 @@ namespace UCCP.Runtime.Registry
             private static object GetDefault(Type type)
             {
                 return type.IsValueType ? Activator.CreateInstance(type) : null;
+            }
+
+            /// <summary>
+            /// Produces a default argument the compiled delegate can unbox safely: missing or null defaults of value types
+            /// become <c>default(T)</c> and raw enum constants become enum values (matching <see cref="MethodBase.Invoke(object, object[])"/>).
+            /// </summary>
+            private static object NormalizeDefault(Type type, object defaultValue)
+            {
+                if (defaultValue is DBNull || defaultValue == Missing.Value || defaultValue == null)
+                {
+                    return GetDefault(type);
+                }
+
+                var underlying = Nullable.GetUnderlyingType(type) ?? type;
+                if (underlying.IsInstanceOfType(defaultValue)) return defaultValue;
+
+                try
+                {
+                    if (underlying.IsEnum) return Enum.ToObject(underlying, defaultValue);
+                    return Convert.ChangeType(defaultValue, underlying, System.Globalization.CultureInfo.InvariantCulture);
+                }
+                catch (Exception ex) when (ex is InvalidCastException || ex is FormatException || ex is OverflowException || ex is ArgumentException)
+                {
+                    return defaultValue;
+                }
             }
 
             private static object GetTaskResult(Task task)

@@ -11,6 +11,7 @@
 
   <ItemGroup>
     <PackageReference Include="coverlet.collector" />
+    <PackageReference Include="Microsoft.Extensions.DependencyInjection" />
     <PackageReference Include="Microsoft.NET.Test.Sdk" />
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio" />
@@ -26,6 +27,7 @@
     <ProjectReference Include="..\..\src\UCCP.Adapters.Mcp\UCCP.Adapters.Mcp.csproj" />
     <ProjectReference Include="..\..\src\UCCP.Adapters.InProc\UCCP.Adapters.InProc.csproj" />
     <ProjectReference Include="..\..\src\UCCP.Storage.SqlServer\UCCP.Storage.SqlServer.csproj" />
+    <ProjectReference Include="..\..\src\UCCP.Extensions.DependencyInjection\UCCP.Extensions.DependencyInjection.csproj" />
   </ItemGroup>
 
 </Project>
