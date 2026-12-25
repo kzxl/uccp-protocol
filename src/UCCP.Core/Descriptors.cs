@@ -12,6 +12,14 @@ namespace UCCP.Core.Contracts.Descriptors
         Admin
     }
 
+    public enum RiskLevel
+    {
+        Low,
+        Medium,
+        High,
+        Critical
+    }
+
     public class SecurityMetadata
     {
         public List<string> RequiredPermissions { get; set; } = new List<string>();
@@ -19,6 +27,9 @@ namespace UCCP.Core.Contracts.Descriptors
         public bool RequiresAuditLog { get; set; } = true;
         public bool HumanApprovalRequired { get; set; } = false;
         public decimal MaxAutoApproveThreshold { get; set; } = 0m;
+
+        /// <summary>Optional role an approver must hold to decide approval tickets for this capability.</summary>
+        public string ApproverRole { get; set; }
     }
 
     public class CapabilityDescriptor
@@ -32,6 +43,7 @@ namespace UCCP.Core.Contracts.Descriptors
         public bool Idempotent { get; set; } = true;
         public bool Transactional { get; set; } = false;
         public int TimeoutMs { get; set; } = 10000;
+        public RiskLevel RiskLevel { get; set; } = RiskLevel.Low;
         public List<string> Tags { get; set; } = new List<string>();
         public SecurityMetadata Security { get; set; } = new SecurityMetadata();
         public JObject InputSchema { get; set; }

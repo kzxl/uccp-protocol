@@ -79,4 +79,23 @@ namespace UCCP.Core.Contracts.Execution
     {
         Task RecordAsync(AuditEvent auditEvent);
     }
+
+    /// <summary>Invokes the next stage of the UCCP middleware pipeline.</summary>
+    public delegate Task<UccpResponseEnvelope> UccpMiddlewareNext(
+        UccpRequestEnvelope request,
+        ClaimsPrincipal principal,
+        CancellationToken cancellationToken);
+
+    /// <summary>
+    /// Cross-cutting request interceptor (logging, rate limiting, tracing). Middleware runs in
+    /// registration order around the runtime core and may short-circuit by not calling <c>next</c>.
+    /// </summary>
+    public interface IUccpMiddleware
+    {
+        Task<UccpResponseEnvelope> InvokeAsync(
+            UccpRequestEnvelope request,
+            ClaimsPrincipal principal,
+            UccpMiddlewareNext next,
+            CancellationToken cancellationToken);
+    }
 }

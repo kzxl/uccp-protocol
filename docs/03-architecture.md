@@ -35,7 +35,7 @@ flowchart TD
     end
 
     subgraph EnterpriseBackends ["Persistence & Business Services"]
-        E1["Enterprise App Services (MDS, Sales, Inventory)"]
+        E1["Enterprise App Services (Warehouse, Sales, Inventory)"]
         E2["Relational Database (SQL Server, PostgreSQL)"]
         E3["External APIs & Message Brokers"]
     end
@@ -115,7 +115,7 @@ graph LR
             Policy["LocalPolicyEngine"]
             Runtime["DirectRuntime"]
         end
-        Services["Domain Services (MdsStockInAppService)"]
+        Services["Domain Services (StockInAppService)"]
         DB[(SQL Server via EF6/Dapper)]
     end
 

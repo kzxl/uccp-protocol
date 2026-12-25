@@ -1,11 +1,11 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
-
   <PropertyGroup>
     <TargetFramework>netstandard2.0</TargetFramework>
+    <PackageId>UCCP.Core</PackageId>
+    <Description>Core contracts, envelopes, capability descriptors, storage interfaces, and security models for the Unified Capability &amp; Context Protocol (UCCP).</Description>
+    <PackageTags>uccp;contracts;ai-agent;mcp;abac;netstandard20;dotnet</PackageTags>
   </PropertyGroup>
-
   <ItemGroup>
-    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
+    <PackageReference Include="Newtonsoft.Json" />
   </ItemGroup>
-
 </Project>

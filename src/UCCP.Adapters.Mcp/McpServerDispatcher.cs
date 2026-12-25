@@ -4,6 +4,7 @@ using System.Security.Claims;
 using System.Threading;
 using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
+using UCCP.Core.Contracts.Descriptors;
 using UCCP.Core.Contracts.Envelopes;
 using UCCP.Core.Contracts.Execution;
 using UCCP.Runtime.Registry;
@@ -12,6 +13,9 @@ namespace UCCP.Adapters.Mcp
 {
     public class McpServerDispatcher
     {
+        private const int DefaultSearchResults = 10;
+        private const int MaxSearchResults = 50;
+
         private readonly IUccpRuntime _runtime;
         private readonly InMemoryCapabilityRegistry _registry;
 
@@ -72,7 +76,7 @@ namespace UCCP.Adapters.Mcp
             }
         }
 
-        private async Task<List<McpTool>> HandleToolsListAsync(ClaimsPrincipal principal)
+        private Task<List<McpTool>> HandleToolsListAsync(ClaimsPrincipal principal)
         {
             var tools = new List<McpTool>
             {
@@ -94,8 +98,9 @@ namespace UCCP.Adapters.Mcp
                     InputSchema = JObject.Parse(@"{
                         ""type"": ""object"",
                         ""properties"": {
-                            ""domain"": { ""type"": ""string"", ""description"": ""Target business domain (e.g. 'inventory', 'purchasing') or '*' for all."" },
-                            ""query"": { ""type"": ""string"", ""description"": ""Keywords describing user intent (e.g. 'check stock', 'create po')."" }
+                            ""domain"": { ""type"": ""string"", ""description"": ""Target business domain (e.g. 'documents', 'notifications') or '*' for all."" },
+                            ""query"": { ""type"": ""string"", ""description"": ""Keywords describing user intent (e.g. 'search records', 'send message')."" },
+                            ""maxResults"": { ""type"": ""integer"", ""minimum"": 1, ""maximum"": 50, ""description"": ""Maximum number of capabilities returned (default 10)."" }
                         },
                         ""required"": [""domain""]
                     }")
@@ -108,14 +113,14 @@ namespace UCCP.Adapters.Mcp
                     InputSchema = JObject.Parse(@"{
                         ""type"": ""object"",
                         ""properties"": {
-                            ""capabilityId"": { ""type"": ""string"", ""description"": ""Target capability identifier (e.g. 'inventory.material.stock.query@v1.0')."" }
+                            ""capabilityId"": { ""type"": ""string"", ""description"": ""Target capability identifier (e.g. 'documents.record.search@v1.0')."" }
                         },
                         ""required"": [""capabilityId""]
                     }")
                 }
             };
 
-            return tools;
+            return Task.FromResult(tools);
         }
 
         private async Task<CallToolResult> HandleToolsCallAsync(
@@ -161,7 +166,15 @@ namespace UCCP.Adapters.Mcp
                 var domain = arguments["domain"]?.ToString();
                 var query = arguments["query"]?.ToString();
 
-                var capabilities = await _registry.SearchCapabilitiesAsync(domain, query, principal).ConfigureAwait(false);
+                int maxResults = DefaultSearchResults;
+                var maxToken = arguments["maxResults"];
+                if (maxToken != null && (maxToken.Type == JTokenType.Integer || maxToken.Type == JTokenType.Float))
+                {
+                    var requested = maxToken.Value<double>();
+                    maxResults = requested < 1 ? 1 : requested > MaxSearchResults ? MaxSearchResults : (int)requested;
+                }
+
+                var capabilities = await _registry.SearchCapabilitiesAsync(domain, query, principal, maxResults).ConfigureAwait(false);
                 var text = Newtonsoft.Json.JsonConvert.SerializeObject(capabilities, Newtonsoft.Json.Formatting.Indented);
                 return new CallToolResult
                 {
@@ -183,7 +196,7 @@ namespace UCCP.Adapters.Mcp
                 }
 
                 var descriptor = await _registry.GetDescriptorAsync(capId).ConfigureAwait(false);
-                if (descriptor == null)
+                if (descriptor == null || !IsVisibleTo(descriptor, principal))
                 {
                     return new CallToolResult
                     {
@@ -251,11 +264,18 @@ namespace UCCP.Adapters.Mcp
 
             if (response.Status == ExecutionStatus.PendingApproval)
             {
+                var pendingText = response.Summary ?? "Execution suspended pending human approval.";
+                if (!string.IsNullOrEmpty(response.ApprovalTicketId)
+                    && pendingText.IndexOf(response.ApprovalTicketId, StringComparison.Ordinal) < 0)
+                {
+                    pendingText += $" [ApprovalTicket: {response.ApprovalTicketId}]";
+                }
+
                 return new CallToolResult
                 {
                     Content = new List<ContentBlock>
                     {
-                        new ContentBlock { Text = response.Summary }
+                        new ContentBlock { Text = pendingText }
                     }
                 };
             }
@@ -268,6 +288,32 @@ namespace UCCP.Adapters.Mcp
                     new ContentBlock { Text = $"[Execution Failed: {response.Error?.Code}] {response.Error?.Message}" }
                 }
             };
+        }
+
+        /// <summary>
+        /// Mirrors the registry discovery filter: a capability restricted to roles the caller does not hold is reported
+        /// as not found by stage 3, so schema hydration cannot be used to enumerate hidden capabilities.
+        /// </summary>
+        private static bool IsVisibleTo(CapabilityDescriptor descriptor, ClaimsPrincipal principal)
+        {
+            var roles = descriptor.Security?.RequiredRoles;
+            var perms = descriptor.Security?.RequiredPermissions;
+            bool hasRoles = roles != null && roles.Count > 0;
+            bool hasPerms = perms != null && perms.Count > 0;
+
+            if (!hasRoles && !hasPerms) return true;
+            if (principal == null) return false;
+
+            if (hasRoles)
+            {
+                foreach (var role in roles)
+                {
+                    if (principal.IsInRole(role)) return true;
+                }
+                return false;
+            }
+
+            return true;
         }
     }
 }

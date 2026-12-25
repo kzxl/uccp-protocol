@@ -44,20 +44,20 @@ UCCP decouples **Transport** (HTTP, gRPC, WebSocket, Stdio), **Mediation** (Prot
 
 This technical documentation suite contains the complete formal analysis, specification, and validation framework:
 
-- [01-research-existing-protocols.md](file:///e:/00.ERP/ERP/docs/uccp/01-research-existing-protocols.md): Comparative analysis of 10 industry protocols across 15 architectural criteria.
-- [02-first-principles.md](file:///e:/00.ERP/ERP/docs/uccp/02-first-principles.md): Foundational axioms, separation of concerns, and invariants.
-- [03-architecture.md](file:///e:/00.ERP/ERP/docs/uccp/03-architecture.md): Component topology, Minimal vs. Distributed deployment profiles, and state transitions.
-- [04-capability-model.md](file:///e:/00.ERP/ERP/docs/uccp/04-capability-model.md): Capability taxonomy, hierarchical naming, and contract specifications.
-- [05-context-model.md](file:///e:/00.ERP/ERP/docs/uccp/05-context-model.md): 7-tier context taxonomy, handle propagation, lifetime isolation, and compression.
-- [06-security-model.md](file:///e:/00.ERP/ERP/docs/uccp/06-security-model.md): Zero-Trust security boundary, ABAC, threat modeling, and confused deputy mitigation.
-- [07-execution-runtime.md](file:///e:/00.ERP/ERP/docs/uccp/07-execution-runtime.md): Deterministic execution engine, transactions, idempotency, retry, and compensation.
-- [08-discovery-token-optimization.md](file:///e:/00.ERP/ERP/docs/uccp/08-discovery-token-optimization.md): Multi-stage progressive discovery, semantic filtering, and token diet economics.
-- [09-request-response-contract.md](file:///e:/00.ERP/ERP/docs/uccp/09-request-response-contract.md): Envelope standards (Transport vs. Execution vs. Business Payload) and JSON Schemas.
-- [10-workflow-model.md](file:///e:/00.ERP/ERP/docs/uccp/10-workflow-model.md): Capability composition, DAG pipelines, state machines, and human-in-the-loop approvals.
-- [11-interoperability.md](file:///e:/00.ERP/ERP/docs/uccp/11-interoperability.md): Adapters for MCP, OpenAPI, gRPC, WebSocket, and Native in-process execution.
-- [12-performance-analysis.md](file:///e:/00.ERP/ERP/docs/uccp/12-performance-analysis.md): Latency budgets, serialization benchmarks, token metrics, and scaling limits.
-- [13-technical-specification.md](file:///e:/00.ERP/ERP/docs/uccp/13-technical-specification.md): Formal normative protocol specification and .NET Framework 4.6.2 / .NET 8 implementation contracts.
-- [14-implementation-roadmap.md](file:///e:/00.ERP/ERP/docs/uccp/14-implementation-roadmap.md): 7-phase delivery roadmap with gates, deliverables, and exit criteria.
-- [15-erp-case-study.md](file:///e:/00.ERP/ERP/docs/uccp/15-erp-case-study.md): End-to-end multi-domain enterprise ERP walkthrough with 9 stress-test scenarios.
-- [16-risks-and-tradeoffs.md](file:///e:/00.ERP/ERP/docs/uccp/16-risks-and-tradeoffs.md): Adversarial critique, anti-patterns, when NOT to build UCCP, and 10 formal ADRs.
-- [glossary.md](file:///e:/00.ERP/ERP/docs/uccp/glossary.md): Canonical definitions and domain vocabulary.
+- [01-research-existing-protocols.md](./01-research-existing-protocols.md): Comparative analysis of 10 industry protocols
+- [02-first-principles.md](./02-first-principles.md): Foundational axioms, separation of concerns, and invariants
+- [03-architecture.md](./03-architecture.md): Component topology, Minimal vs. Distributed deployment profiles
+- [04-capability-model.md](./04-capability-model.md): Capability taxonomy, hierarchical naming, and contract specification
+- [05-context-model.md](./05-context-model.md): 7-tier context taxonomy, handle propagation, lifetime isolation
+- [06-security-model.md](./06-security-model.md): Zero-Trust security boundary, ABAC, threat modeling, and controls
+- [07-execution-runtime.md](./07-execution-runtime.md): Deterministic execution engine, transactions, idempotency
+- [08-discovery-token-optimization.md](./08-discovery-token-optimization.md): Multi-stage progressive discovery
+- [09-request-response-contract.md](./09-request-response-contract.md): Envelope standards (Transport vs. Execution)
+- [10-workflow-model.md](./10-workflow-model.md): Capability composition, DAG pipelines, state machines, and HITL
+- [11-interoperability.md](./11-interoperability.md): Adapters for MCP, OpenAPI, gRPC, WebSocket, and Native in-proc
+- [12-performance-analysis.md](./12-performance-analysis.md): Latency budgets, serialization benchmarks, token diet
+- [13-technical-specification.md](./13-technical-specification.md): Formal normative protocol specification
+- [14-implementation-roadmap.md](./14-implementation-roadmap.md): 7-phase delivery roadmap with gates and deliverables
+- [15-erp-case-study.md](./15-erp-case-study.md): End-to-end multi-domain enterprise walkthrough
+- [16-risks-and-tradeoffs.md](./16-risks-and-tradeoffs.md): Adversarial critique, anti-patterns, when NOT to use
+- [glossary.md](./glossary.md): Canonical definitions and domain vocabulary across 15 architectural criteria.

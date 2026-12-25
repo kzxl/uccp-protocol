@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -45,6 +46,30 @@ namespace UCCP.Core.Contracts.Envelopes
 
         [JsonProperty("payload")]
         public JObject Payload { get; set; } = new JObject();
+
+        /// <summary>
+        /// Per-request, in-process state shared between middleware, the runtime and the policy engine.
+        /// Never serialized. Keys starting with <c>uccp.</c> are reserved by the runtime
+        /// (see <see cref="UccpRequestItemKeys"/>) and are reset on entry.
+        /// </summary>
+        [JsonIgnore]
+        public IDictionary<string, object> Items { get; } = new Dictionary<string, object>(StringComparer.Ordinal);
+    }
+
+    /// <summary>Reserved keys for <see cref="UccpRequestEnvelope.Items"/>.</summary>
+    public static class UccpRequestItemKeys
+    {
+        /// <summary>Set by the runtime to the verified approval ticket when the request carries a valid approval token.</summary>
+        public const string ApprovalVerified = "uccp.approval.verified";
+
+        /// <summary>Reserved key prefix. Entries with this prefix supplied by callers are removed by the runtime.</summary>
+        public const string ReservedPrefix = "uccp.";
+    }
+
+    /// <summary>Well-known payload property names interpreted by the runtime.</summary>
+    public static class UccpPayloadKeys
+    {
+        public const string ApprovalToken = "approvalToken";
     }
 
     public class UccpResponseEnvelope
@@ -75,6 +100,10 @@ namespace UCCP.Core.Contracts.Envelopes
 
         [JsonProperty("error")]
         public UccpError Error { get; set; }
+
+        /// <summary>Approval ticket identifier when <see cref="Status"/> is <see cref="ExecutionStatus.PendingApproval"/>.</summary>
+        [JsonProperty("approvalTicketId", NullValueHandling = NullValueHandling.Ignore)]
+        public string ApprovalTicketId { get; set; }
     }
 
     public class UccpError

@@ -1,12 +1,12 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
-
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <PackageId>UCCP.Adapters.Mcp</PackageId>
+    <Description>Model Context Protocol (MCP) adapter with 3-stage progressive capability discovery for UCCP.</Description>
+    <PackageTags>uccp;mcp;model-context-protocol;adapter;dotnet</PackageTags>
+  </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\UCCP.Core\UCCP.Core.csproj" />
     <ProjectReference Include="..\UCCP.Runtime\UCCP.Runtime.csproj" />
   </ItemGroup>
-
-  <PropertyGroup>
-    <TargetFramework>netstandard2.0</TargetFramework>
-  </PropertyGroup>
-
 </Project>

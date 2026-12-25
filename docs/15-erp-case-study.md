@@ -66,7 +66,7 @@ sequenceDiagram
     Gateway-->>Agent: JSON Response with Text Summary
     
     Note over Gateway,Audit: Step 12: Immutable Audit Logging
-    Gateway->>Audit: LogAction("planner.hoang", "DRAFT_PO", "PO-2026-0891", TraceId)
+    Gateway->>Audit: LogAction("planner.alex", "DRAFT_PO", "PO-2026-0891", TraceId)
     
     Agent-->>User: "Tồn kho RM-STEEL-01 hiện là 150 KG (dưới định mức 500 KG). Đã tạo dự thảo đơn mua #PO-2026-0891 (350 KG từ Hòa Phát, đơn giá $1.20/KG). Bạn có muốn gửi duyệt không?"
 ```

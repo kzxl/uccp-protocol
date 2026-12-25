@@ -6,19 +6,42 @@ using System.Threading.Tasks;
 using Newtonsoft.Json.Linq;
 using UCCP.Core.Contracts.Context;
 using UCCP.Core.Contracts.Execution;
+using UCCP.Core.Contracts.Storage;
 using UCCP.Core.Contracts.Workflow;
 using UCCP.Runtime.Registry;
+using UCCP.Runtime.Storage;
 
 namespace UCCP.Runtime.Workflow
 {
+    /// <summary>
+    /// DAG workflow runner with saga semantics. Every completed step is checkpointed (identifier and output) in an
+    /// <see cref="ISagaStateStore"/>; on failure completed steps are compensated in reverse completion order and the
+    /// saga moves through Compensating to Compensated (or Failed when a compensation cannot run).
+    /// </summary>
     public class LightweightDagRunner : IWorkflowEngine
     {
-        private readonly InMemoryCapabilityRegistry _registry;
         private const int MaxAllowedSteps = 50;
+        private const string OutputSummaryKey = "summary";
+        private const string OutputDataKey = "data";
 
+        private readonly InMemoryCapabilityRegistry _registry;
+        private readonly ISagaStateStore _sagaStore;
+
+        /// <summary>v1.0-compatible constructor. Checkpoints are kept in an <see cref="InMemorySagaStateStore"/>.</summary>
         public LightweightDagRunner(InMemoryCapabilityRegistry registry)
+            : this(registry, null)
+        {
+        }
+
+        public LightweightDagRunner(InMemoryCapabilityRegistry registry, ISagaStateStore sagaStateStore)
         {
             _registry = registry ?? throw new ArgumentNullException(nameof(registry));
+            _sagaStore = sagaStateStore ?? new InMemorySagaStateStore();
+        }
+
+        public ISagaStateStore SagaStateStore
+        {
+            get { return _sagaStore; }
         }
 
         public void ValidateWorkflow(WorkflowDefinition workflow)
@@ -43,6 +66,11 @@ namespace UCCP.Runtime.Workflow
                 if (string.IsNullOrEmpty(step.StepId))
                 {
                     throw new ArgumentException("Workflow step is missing StepId.", nameof(workflow));
+                }
+
+                if (adjacency.ContainsKey(step.StepId))
+                {
+                    throw new ArgumentException($"Workflow contains duplicate StepId '{step.StepId}'.", nameof(workflow));
                 }
 
                 inDegree[step.StepId] = step.DependsOn?.Count ?? 0;
@@ -88,22 +116,114 @@ namespace UCCP.Runtime.Workflow
             }
         }
 
-        public async Task<ExecutionResult> ExecuteWorkflowAsync(
+        /// <summary>v1.0 entry point. Runs the workflow under a newly generated saga identifier.</summary>
+        public Task<ExecutionResult> ExecuteWorkflowAsync(
             WorkflowDefinition workflow,
             JObject initialInput,
             ExecutionContextData context,
             CancellationToken cancellationToken)
         {
+            return ExecuteWorkflowAsync(workflow, initialInput, context, Guid.NewGuid().ToString("N"), cancellationToken);
+        }
+
+        /// <summary>Runs the workflow under the caller-supplied <paramref name="sagaId"/> so it can later be resumed or inspected.</summary>
+        public async Task<ExecutionResult> ExecuteWorkflowAsync(
+            WorkflowDefinition workflow,
+            JObject initialInput,
+            ExecutionContextData context,
+            string sagaId,
+            CancellationToken cancellationToken)
+        {
             if (workflow == null) throw new ArgumentNullException(nameof(workflow));
+            if (string.IsNullOrEmpty(sagaId)) throw new ArgumentNullException(nameof(sagaId));
 
             // 1. Pre-validate DAG topology before starting execution
             ValidateWorkflow(workflow);
 
-            var stepResults = new Dictionary<string, ExecutionResult>(StringComparer.OrdinalIgnoreCase);
-            var completedSteps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var executedStepsForCompensation = new Stack<Tuple<WorkflowStep, ExecutionResult>>();
+            var existing = await _sagaStore.GetAsync(sagaId, cancellationToken).ConfigureAwait(false);
+            if (existing != null)
+            {
+                throw new InvalidOperationException($"Saga '{sagaId}' already exists. Use ResumeAsync to continue it.");
+            }
 
-            var remainingSteps = workflow.Steps.ToList();
+            var state = new SagaState
+            {
+                SagaId = sagaId,
+                WorkflowId = workflow.WorkflowId,
+                TenantId = context?.TenantId,
+                Status = SagaStatus.Running
+            };
+
+            await _sagaStore.SaveAsync(state, cancellationToken).ConfigureAwait(false);
+            return await RunAsync(workflow, initialInput, context, state, cancellationToken).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Resumes a persisted saga. Running sagas continue after their last checkpoint without re-executing completed
+        /// steps; Compensating or Failed sagas retry outstanding compensations; Completed and Compensated sagas return
+        /// their terminal result without executing anything.
+        /// </summary>
+        public async Task<ExecutionResult> ResumeAsync(
+            string sagaId,
+            WorkflowDefinition workflow,
+            JObject initialInput,
+            ExecutionContextData context,
+            CancellationToken cancellationToken = default(CancellationToken))
+        {
+            if (string.IsNullOrEmpty(sagaId)) throw new ArgumentNullException(nameof(sagaId));
+            if (workflow == null) throw new ArgumentNullException(nameof(workflow));
+
+            ValidateWorkflow(workflow);
+
+            var state = await _sagaStore.GetAsync(sagaId, cancellationToken).ConfigureAwait(false);
+            if (state == null)
+            {
+                throw new KeyNotFoundException($"Saga '{sagaId}' does not exist.");
+            }
+
+            EnsureCollections(state);
+
+            if (!string.IsNullOrEmpty(state.WorkflowId)
+                && !string.Equals(state.WorkflowId, workflow.WorkflowId, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new InvalidOperationException($"Saga '{sagaId}' belongs to workflow '{state.WorkflowId}', not '{workflow.WorkflowId}'.");
+            }
+
+            var stateTenant = string.IsNullOrEmpty(state.TenantId) ? "default" : state.TenantId;
+            var callerTenant = string.IsNullOrEmpty(context?.TenantId) ? "default" : context.TenantId;
+            if (!string.Equals(stateTenant, callerTenant, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new UnauthorizedAccessException($"Saga '{sagaId}' belongs to a different tenant.");
+            }
+
+            switch (state.Status)
+            {
+                case SagaStatus.Running:
+                    return await RunAsync(workflow, initialInput, context, state, cancellationToken).ConfigureAwait(false);
+
+                case SagaStatus.Completed:
+                    return BuildFinalResult(workflow, RestoreResults(state));
+
+                case SagaStatus.Compensated:
+                    return BuildFailureResult(workflow, state.ErrorMessage, compensationFailed: false);
+
+                default:
+                    // Compensating (crashed mid-rollback) or Failed (a compensation could not run): retry the rollback.
+                    bool allCompensated = await CompensateAsync(workflow, state, context).ConfigureAwait(false);
+                    return BuildFailureResult(workflow, state.ErrorMessage, !allCompensated);
+            }
+        }
+
+        private async Task<ExecutionResult> RunAsync(
+            WorkflowDefinition workflow,
+            JObject initialInput,
+            ExecutionContextData context,
+            SagaState state,
+            CancellationToken cancellationToken)
+        {
+            var stepResults = RestoreResults(state);
+            var completedSteps = new HashSet<string>(state.CompletedStepIds, StringComparer.OrdinalIgnoreCase);
+            var remainingSteps = workflow.Steps.Where(s => !completedSteps.Contains(s.StepId)).ToList();
 
             try
             {
@@ -121,99 +241,260 @@ namespace UCCP.Runtime.Workflow
                         throw new InvalidOperationException($"Deadlock detected in workflow '{workflow.WorkflowId}': Unsatisfied step prerequisites.");
                     }
 
-                    // Execute ready steps in parallel
-                    var tasks = readySteps.Select(async step =>
-                    {
-                        // Check condition
-                        if (step.Condition != null && !step.Condition(stepResults))
-                        {
-                            return new { Step = step, Result = new ExecutionResult { Success = true, Summary = "Step skipped by condition." }, Skipped = true };
-                        }
+                    // Conditions and input mappers observe a stable snapshot of the results completed so far.
+                    var snapshot = new Dictionary<string, ExecutionResult>(stepResults, StringComparer.OrdinalIgnoreCase);
+                    var outcomes = await Task.WhenAll(readySteps.Select(step =>
+                        ExecuteStepAsync(step, snapshot, initialInput, context, cancellationToken))).ConfigureAwait(false);
 
-                        var executor = _registry.GetExecutor(step.CapabilityId);
-                        if (executor == null)
-                        {
-                            throw new KeyNotFoundException($"Capability '{step.CapabilityId}' required by step '{step.StepId}' is not registered.");
-                        }
-
-                        var input = step.InputMapper != null
-                            ? step.InputMapper(stepResults, initialInput)
-                            : initialInput;
-
-                        var res = await executor.ExecuteAsync(input, context, cancellationToken).ConfigureAwait(false);
-                        return new { Step = step, Result = res, Skipped = false };
-                    });
-
-                    var stepOutcomes = await Task.WhenAll(tasks).ConfigureAwait(false);
-
-                    foreach (var outcome in stepOutcomes)
+                    // Checkpoint every successful sibling first so that all of them are compensated on failure.
+                    StepOutcome firstFailure = null;
+                    foreach (var outcome in outcomes)
                     {
                         if (!outcome.Result.Success)
                         {
-                            throw new Exception($"Step '{outcome.Step.StepId}' failed: {outcome.Result.ErrorMessage}");
+                            if (firstFailure == null) firstFailure = outcome;
+                            continue;
                         }
 
                         stepResults[outcome.Step.StepId] = outcome.Result;
                         completedSteps.Add(outcome.Step.StepId);
                         remainingSteps.Remove(outcome.Step);
 
-                        if (!outcome.Skipped)
+                        state.CompletedStepIds.Add(outcome.Step.StepId);
+                        if (outcome.Skipped) state.SkippedStepIds.Add(outcome.Step.StepId);
+                        state.StepOutputs[outcome.Step.StepId] = new JObject
                         {
-                            executedStepsForCompensation.Push(Tuple.Create(outcome.Step, outcome.Result));
-                        }
+                            [OutputSummaryKey] = outcome.Result.Summary,
+                            [OutputDataKey] = outcome.Result.Data != null ? outcome.Result.Data.DeepClone() : null
+                        };
+                    }
+
+                    // Always persist completed siblings using CancellationToken.None so cancellation never loses compensation state.
+                    await _sagaStore.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
+
+                    if (firstFailure != null)
+                    {
+                        throw new WorkflowStepFailedException(
+                            $"Step '{firstFailure.Step.StepId}' failed: {firstFailure.Result.ErrorMessage}");
                     }
                 }
 
-                var finalStep = workflow.Steps.LastOrDefault();
-                var finalResult = finalStep != null && stepResults.ContainsKey(finalStep.StepId)
-                    ? stepResults[finalStep.StepId]
-                    : new ExecutionResult { Success = true, Summary = "Workflow completed successfully." };
+                state.Status = SagaStatus.Completed;
+                state.ErrorMessage = null;
+                await TrySaveAsync(state).ConfigureAwait(false);
 
-                return finalResult;
+                return BuildFinalResult(workflow, stepResults);
             }
             catch (Exception ex)
             {
-                // Run Saga Compensations in reverse order
-                await ExecuteCompensationAsync(executedStepsForCompensation, context).ConfigureAwait(false);
+                state.Status = SagaStatus.Compensating;
+                state.ErrorMessage = ex.Message;
+                await TrySaveAsync(state).ConfigureAwait(false);
 
-                return new ExecutionResult
-                {
-                    Success = false,
-                    ErrorMessage = $"Workflow '{workflow.WorkflowId}' execution failed: {ex.Message} (All compensations rolled back).",
-                    ErrorCode = "UCCP_500_WORKFLOW_FAILED"
-                };
+                // Run saga compensations in reverse completion order
+                bool allCompensated = await CompensateAsync(workflow, state, context).ConfigureAwait(false);
+                return BuildFailureResult(workflow, ex.Message, !allCompensated);
             }
         }
 
-        private async Task ExecuteCompensationAsync(
-            Stack<Tuple<WorkflowStep, ExecutionResult>> executedSteps,
-            ExecutionContextData context)
+        private async Task<StepOutcome> ExecuteStepAsync(
+            WorkflowStep step,
+            Dictionary<string, ExecutionResult> stepResults,
+            JObject initialInput,
+            ExecutionContextData context,
+            CancellationToken cancellationToken)
         {
-            while (executedSteps.Count > 0)
+            try
             {
-                var item = executedSteps.Pop();
-                var step = item.Item1;
-                var res = item.Item2;
-
-                if (!string.IsNullOrEmpty(step.CompensatingCapabilityId))
+                if (step.Condition != null && !step.Condition(stepResults))
                 {
-                    try
-                    {
-                        var compExecutor = _registry.GetExecutor(step.CompensatingCapabilityId);
-                        if (compExecutor != null)
-                        {
-                            var compInput = step.CompensationInputMapper != null
-                                ? step.CompensationInputMapper(res)
-                                : res.Data;
-
-                            await compExecutor.ExecuteAsync(compInput, context, CancellationToken.None).ConfigureAwait(false);
-                        }
-                    }
-                    catch
-                    {
-                        // Log compensation failure in production audit
-                    }
+                    return new StepOutcome(step, new ExecutionResult { Success = true, Summary = "Step skipped by condition." }, skipped: true);
                 }
+
+                var executor = _registry.GetExecutor(step.CapabilityId);
+                if (executor == null)
+                {
+                    return new StepOutcome(step, new ExecutionResult
+                    {
+                        Success = false,
+                        ErrorCode = "UCCP_404_CAPABILITY_NOT_FOUND",
+                        ErrorMessage = $"Capability '{step.CapabilityId}' required by step '{step.StepId}' is not registered."
+                    }, skipped: false);
+                }
+
+                var input = step.InputMapper != null
+                    ? step.InputMapper(stepResults, initialInput)
+                    : initialInput;
+
+                var result = await executor.ExecuteAsync(input, context, cancellationToken).ConfigureAwait(false);
+                return new StepOutcome(step, result ?? new ExecutionResult { Success = false, ErrorMessage = "Executor returned no result." }, skipped: false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Return a cancelled outcome so parallel siblings that already completed are still checkpointed & compensated.
+                return new StepOutcome(step, new ExecutionResult
+                {
+                    Success = false,
+                    ErrorCode = "UCCP_499_CANCELLED",
+                    ErrorMessage = $"Step '{step.StepId}' was cancelled."
+                }, skipped: false);
+            }
+            catch (Exception ex)
+            {
+                return new StepOutcome(step, new ExecutionResult
+                {
+                    Success = false,
+                    ErrorCode = "UCCP_500_INTERNAL_ERROR",
+                    ErrorMessage = ex.Message
+                }, skipped: false);
+            }
+        }
+
+        /// <summary>Compensates completed, non-skipped, not yet compensated steps in reverse order. Returns true when all succeeded.</summary>
+        private async Task<bool> CompensateAsync(WorkflowDefinition workflow, SagaState state, ExecutionContextData context)
+        {
+            var stepsById = workflow.Steps.ToDictionary(s => s.StepId, StringComparer.OrdinalIgnoreCase);
+            var skipped = new HashSet<string>(state.SkippedStepIds, StringComparer.OrdinalIgnoreCase);
+            var compensated = new HashSet<string>(state.CompensatedStepIds, StringComparer.OrdinalIgnoreCase);
+            var results = RestoreResults(state);
+            bool allSucceeded = true;
+
+            state.Status = SagaStatus.Compensating;
+
+            for (int i = state.CompletedStepIds.Count - 1; i >= 0; i--)
+            {
+                var stepId = state.CompletedStepIds[i];
+                if (skipped.Contains(stepId) || compensated.Contains(stepId)) continue;
+
+                WorkflowStep step;
+                if (!stepsById.TryGetValue(stepId, out step) || string.IsNullOrEmpty(step.CompensatingCapabilityId))
+                {
+                    continue; // Nothing to undo for this step.
+                }
+
+                try
+                {
+                    var compExecutor = _registry.GetExecutor(step.CompensatingCapabilityId);
+                    if (compExecutor == null)
+                    {
+                        allSucceeded = false;
+                        continue;
+                    }
+
+                    ExecutionResult stepResult;
+                    if (!results.TryGetValue(stepId, out stepResult)) stepResult = new ExecutionResult { Success = true };
+
+                    var compInput = step.CompensationInputMapper != null
+                        ? step.CompensationInputMapper(stepResult)
+                        : stepResult.Data;
+
+                    var compResult = await compExecutor.ExecuteAsync(compInput, context, CancellationToken.None).ConfigureAwait(false);
+                    if (compResult != null && !compResult.Success)
+                    {
+                        allSucceeded = false;
+                        continue;
+                    }
+
+                    state.CompensatedStepIds.Add(stepId);
+                    compensated.Add(stepId);
+                    await TrySaveAsync(state).ConfigureAwait(false);
+                }
+                catch
+                {
+                    allSucceeded = false;
+                }
+            }
+
+            state.Status = allSucceeded ? SagaStatus.Compensated : SagaStatus.Failed;
+            await TrySaveAsync(state).ConfigureAwait(false);
+            return allSucceeded;
+        }
+
+        private async Task TrySaveAsync(SagaState state)
+        {
+            try
+            {
+                await _sagaStore.SaveAsync(state, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Checkpoint persistence must never block compensation; the saga can be resumed from the last saved state.
+            }
+        }
+
+        private static void EnsureCollections(SagaState state)
+        {
+            if (state.CompletedStepIds == null) state.CompletedStepIds = new List<string>();
+            if (state.SkippedStepIds == null) state.SkippedStepIds = new List<string>();
+            if (state.CompensatedStepIds == null) state.CompensatedStepIds = new List<string>();
+            if (state.StepOutputs == null) state.StepOutputs = new Dictionary<string, JObject>(StringComparer.OrdinalIgnoreCase);
+        }
+
+        private static Dictionary<string, ExecutionResult> RestoreResults(SagaState state)
+        {
+            var results = new Dictionary<string, ExecutionResult>(StringComparer.OrdinalIgnoreCase);
+            if (state.StepOutputs == null) return results;
+
+            foreach (var kvp in state.StepOutputs)
+            {
+                var checkpoint = kvp.Value ?? new JObject();
+                var summary = checkpoint[OutputSummaryKey];
+                results[kvp.Key] = new ExecutionResult
+                {
+                    Success = true,
+                    Summary = summary != null && summary.Type != JTokenType.Null ? summary.ToString() : null,
+                    Data = checkpoint[OutputDataKey] as JObject
+                };
+            }
+
+            return results;
+        }
+
+        private static ExecutionResult BuildFinalResult(WorkflowDefinition workflow, Dictionary<string, ExecutionResult> stepResults)
+        {
+            var finalStep = workflow.Steps.LastOrDefault();
+            ExecutionResult finalResult;
+            if (finalStep != null && stepResults.TryGetValue(finalStep.StepId, out finalResult))
+            {
+                return finalResult;
+            }
+
+            return new ExecutionResult { Success = true, Summary = "Workflow completed successfully." };
+        }
+
+        private static ExecutionResult BuildFailureResult(WorkflowDefinition workflow, string reason, bool compensationFailed)
+        {
+            var suffix = compensationFailed
+                ? "(One or more compensations failed; saga state is Failed and can be resumed.)"
+                : "(All compensations rolled back).";
+
+            return new ExecutionResult
+            {
+                Success = false,
+                ErrorMessage = $"Workflow '{workflow.WorkflowId}' execution failed: {reason} {suffix}",
+                ErrorCode = compensationFailed ? "UCCP_500_COMPENSATION_FAILED" : "UCCP_500_WORKFLOW_FAILED"
+            };
+        }
+
+        private sealed class StepOutcome
+        {
+            public StepOutcome(WorkflowStep step, ExecutionResult result, bool skipped)
+            {
+                Step = step;
+                Result = result;
+                Skipped = skipped;
+            }
+
+            public WorkflowStep Step { get; }
+            public ExecutionResult Result { get; }
+            public bool Skipped { get; }
+        }
+
+        private sealed class WorkflowStepFailedException : Exception
+        {
+            public WorkflowStepFailedException(string message)
+                : base(message)
+            {
             }
         }
     }

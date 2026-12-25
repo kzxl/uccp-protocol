@@ -464,7 +464,8 @@ namespace UCCP.Tests
                 })
             };
 
-            var mcpRes = await _mcpDispatcher.DispatchAsync(mcpReq);
+            var user = CreatePrincipal("staff_schema", "WarehouseStaff");
+            var mcpRes = await _mcpDispatcher.DispatchAsync(mcpReq, user);
 
             Assert.Null(mcpRes.Error);
             var callResult = mcpRes.Result as CallToolResult;

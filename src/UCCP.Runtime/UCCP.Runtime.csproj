@@ -1,15 +1,12 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
-
-  <ItemGroup>
-    <ProjectReference Include="..\UCCP.Core\UCCP.Core.csproj" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <PackageReference Include="Newtonsoft.Json" Version="13.0.4" />
-  </ItemGroup>
-
   <PropertyGroup>
     <TargetFramework>netstandard2.0</TargetFramework>
+    <PackageId>UCCP.Runtime</PackageId>
+    <Description>Hardened UCCP execution runtime with scoped idempotency, declarative ABAC, JSON Schema validation (ReDoS-safe), HITL approval manager, middleware pipeline, and persisted DAG saga runner.</Description>
+    <PackageTags>uccp;runtime;abac;saga;approval;json-schema;dotnet</PackageTags>
   </PropertyGroup>
-
+  <ItemGroup>
+    <ProjectReference Include="..\UCCP.Core\UCCP.Core.csproj" />
+    <PackageReference Include="Newtonsoft.Json" />
+  </ItemGroup>
 </Project>

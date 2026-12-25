@@ -25,4 +25,29 @@ namespace UCCP.Core.Contracts.Context
 
         Task<ExecutionContextData> HydrateExecutionContextAsync(ClaimsPrincipal principal, string contextHandle);
     }
+
+    /// <summary>Controls how raw capability output is condensed before being returned to an agent.</summary>
+    public class ContextHydrationOptions
+    {
+        /// <summary>Maximum number of characters of the compressed text. Zero or negative disables the cap.</summary>
+        public int MaxChars { get; set; } = 2000;
+
+        /// <summary>Maximum number of collection items to include. Zero or negative disables the cap.</summary>
+        public int MaxItems { get; set; } = 20;
+
+        /// <summary>When true only a summary line is produced, without item samples.</summary>
+        public bool SummaryOnly { get; set; }
+
+        /// <summary>When true metadata such as item counts and type names is included.</summary>
+        public bool IncludeMetadata { get; set; } = true;
+    }
+
+    /// <summary>
+    /// External context engine seam: condenses a raw payload (for example a large result set) into a
+    /// compact, token-efficient textual representation. Returns null when the payload is not supported.
+    /// </summary>
+    public interface IContextCompressor
+    {
+        string Compress(object rawPayload, ContextHydrationOptions options);
+    }
 }

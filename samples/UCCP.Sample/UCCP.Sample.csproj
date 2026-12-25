@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\UCCP.Core\UCCP.Core.csproj" />
+    <ProjectReference Include="..\..\src\UCCP.Runtime\UCCP.Runtime.csproj" />
+    <ProjectReference Include="..\..\src\UCCP.Adapters.Mcp\UCCP.Adapters.Mcp.csproj" />
+  </ItemGroup>
+</Project>

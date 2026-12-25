@@ -105,7 +105,7 @@ Every capability registered in UCCP provides a machine-readable descriptor:
   "timeoutMs": 5000,
   "tags": ["stock", "approval", "material", "finance-impact"],
   "security": {
-    "requiredPermissions": ["MDS.Inventory.MaterialStockIn.Approve"],
+    "requiredPermissions": ["inventory.stock_in.approve"],
     "requiredRoles": ["WarehouseManager", "InventorySupervisor"],
     "requiresAuditLog": true,
     "humanApprovalRequired": true
