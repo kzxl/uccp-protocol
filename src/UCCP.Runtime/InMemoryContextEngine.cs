@@ -36,6 +36,12 @@ namespace UCCP.Runtime.Context
         /// <summary>HMAC secret used to sign handles. A random per-instance secret is generated when empty.</summary>
         public string Secret { get; set; }
 
+        /// <summary>
+        /// Optional key ring (v2.1). When set it takes precedence over <see cref="Secret"/>. A ring exposing a key
+        /// identifier (for example <see cref="RotatingKeyRing"/>) issues <c>ctx_hnd:v2</c> handles.
+        /// </summary>
+        public IContextHandleKeyRing KeyRing { get; set; }
+
         /// <summary>Backing store for handle payloads. Defaults to <see cref="InMemoryContextHandleStore"/>.</summary>
         public IContextHandleStore HandleStore { get; set; }
 
@@ -60,14 +66,46 @@ namespace UCCP.Runtime.Context
     }
 
     /// <summary>
-    /// Context engine issuing HMAC-signed, tenant-scoped opaque handles. Handle format (unchanged from v1.0):
-    /// <c>ctx_hnd:{tenantId}:{id}:{base64url(HMACSHA256(secret, "{tenantId}:{id}"))}</c>.
+    /// v2.1 extension of <see cref="IContextEngine"/> that binds handles to the issuing actor and exposes verified
+    /// entries (including TTL metadata) to adapters such as MCP <c>resources/read</c>.
     /// </summary>
-    public class InMemoryContextEngine : IContextEngine, IContextCompressor, IDisposable
+    public interface IPrincipalBoundContextEngine : IContextEngine
+    {
+        /// <summary>Stores <paramref name="data"/> under a new handle bound to <paramref name="tenantId"/> and <paramref name="ownerId"/>.</summary>
+        Task<string> StoreOwnedContextAsync(string tenantId, string ownerId, object data, TimeSpan ttl);
+
+        /// <summary>
+        /// Verifies the handle signature, tenant, owner and expiry and returns the stored entry. Returns null when the
+        /// entry is unknown or expired. Throws <see cref="ArgumentException"/> for malformed handles and
+        /// <see cref="UnauthorizedAccessException"/> for forged handles, tenant mismatches or owner mismatches.
+        /// Entries stored without an owner (v2.0 API) are tenant-scoped only.
+        /// </summary>
+        Task<ContextHandleEntry> ResolveEntryForOwnerAsync(
+            string tenantId,
+            string ownerId,
+            string contextHandle,
+            CancellationToken cancellationToken = default(CancellationToken));
+    }
+
+    /// <summary>
+    /// Context engine issuing HMAC-signed, tenant-scoped opaque handles.
+    /// Legacy v1 format (default, unchanged from v1.0):
+    /// <c>ctx_hnd:{tenantId}:{id}:{base64url(HMACSHA256(key, "{tenantId}:{id}"))}</c>.
+    /// v2 format (when the key ring exposes a key identifier):
+    /// <c>ctx_hnd:v2:{kid}:{base64url("{tenantId}:{id}")}.{base64url(HMACSHA256(key, "ctx_hnd:v2:{kid}:{payload}"))}</c>.
+    /// </summary>
+    public class InMemoryContextEngine : IPrincipalBoundContextEngine, IContextCompressor, IDisposable
     {
         private const string HandlePrefix = "ctx_hnd";
+        private const string V2Marker = "v2";
 
-        private readonly byte[] _hmacSecret;
+        /// <summary>Upper bound on accepted handle length; longer input is rejected before any cryptographic work.</summary>
+        internal const int MaxHandleLength = 1024;
+
+        /// <summary>Length of an unpadded base64url HMAC-SHA256 tag.</summary>
+        private const int MacLength = 43;
+
+        private readonly IContextHandleKeyRing _keyRing;
         private readonly IContextHandleStore _store;
         private readonly IContextCompressor _compressor;
         private readonly ContextEngineOptions _options;
@@ -95,17 +133,17 @@ namespace UCCP.Runtime.Context
         {
             _options = options ?? throw new ArgumentNullException(nameof(options));
 
-            if (string.IsNullOrEmpty(options.Secret))
+            if (options.KeyRing != null)
             {
-                _hmacSecret = new byte[32];
-                using (var rng = RandomNumberGenerator.Create())
-                {
-                    rng.GetBytes(_hmacSecret);
-                }
+                _keyRing = options.KeyRing;
+            }
+            else if (string.IsNullOrEmpty(options.Secret))
+            {
+                _keyRing = StaticKeyRing.CreateRandom();
             }
             else
             {
-                _hmacSecret = Encoding.UTF8.GetBytes(options.Secret);
+                _keyRing = new StaticKeyRing(options.Secret);
             }
 
             _store = options.HandleStore ?? new InMemoryContextHandleStore();
@@ -122,7 +160,23 @@ namespace UCCP.Runtime.Context
             get { return _store; }
         }
 
-        public async Task<string> StoreContextAsync(string tenantId, object data, TimeSpan ttl)
+        /// <summary>The key ring signing and verifying handles.</summary>
+        public IContextHandleKeyRing KeyRing
+        {
+            get { return _keyRing; }
+        }
+
+        public Task<string> StoreContextAsync(string tenantId, object data, TimeSpan ttl)
+        {
+            return StoreCoreAsync(tenantId, null, data, ttl);
+        }
+
+        public Task<string> StoreOwnedContextAsync(string tenantId, string ownerId, object data, TimeSpan ttl)
+        {
+            return StoreCoreAsync(tenantId, string.IsNullOrEmpty(ownerId) ? null : ownerId, data, ttl);
+        }
+
+        private async Task<string> StoreCoreAsync(string tenantId, string ownerId, object data, TimeSpan ttl)
         {
             if (string.IsNullOrEmpty(tenantId)) tenantId = "default";
             if (tenantId.IndexOf(':') >= 0)
@@ -131,14 +185,14 @@ namespace UCCP.Runtime.Context
             }
 
             var id = Guid.NewGuid().ToString("N");
-            var signature = ComputeSignature($"{tenantId}:{id}");
-            var handle = $"{HandlePrefix}:{tenantId}:{id}:{signature}";
+            var handle = IssueHandle(tenantId, id);
             var now = DateTime.UtcNow;
 
             await _store.SaveAsync(new ContextHandleEntry
             {
                 Handle = handle,
                 TenantId = tenantId,
+                OwnerId = ownerId,
                 Data = data,
                 CreatedUtc = now,
                 ExpiresUtc = now.Add(ttl)
@@ -147,31 +201,32 @@ namespace UCCP.Runtime.Context
             return handle;
         }
 
+        public async Task<ContextHandleEntry> ResolveEntryForOwnerAsync(
+            string tenantId,
+            string ownerId,
+            string contextHandle,
+            CancellationToken cancellationToken = default(CancellationToken))
+        {
+            if (string.IsNullOrEmpty(contextHandle)) return null;
+
+            var handleTenant = VerifyHandleAndTenant(tenantId, contextHandle);
+
+            var entry = await _store.TryGetAsync(contextHandle, handleTenant, cancellationToken).ConfigureAwait(false);
+            if (entry == null || entry.IsExpired(DateTime.UtcNow)) return null;
+
+            if (!string.IsNullOrEmpty(entry.OwnerId) && !string.Equals(entry.OwnerId, ownerId, StringComparison.Ordinal))
+            {
+                throw new UnauthorizedAccessException("Context handle is bound to a different principal.");
+            }
+
+            return entry;
+        }
+
         public async Task<T> ResolveContextAsync<T>(string tenantId, string contextHandle)
         {
             if (string.IsNullOrEmpty(contextHandle)) return default(T);
 
-            var parts = contextHandle.Split(':');
-            if (parts.Length != 4 || parts[0] != HandlePrefix)
-            {
-                throw new ArgumentException("Invalid context handle format.", nameof(contextHandle));
-            }
-
-            var handleTenant = parts[1];
-            var handleId = parts[2];
-            var providedSignature = parts[3];
-
-            var expectedSignature = ComputeSignature($"{handleTenant}:{handleId}");
-            if (!CryptoUtilities.FixedTimeEquals(expectedSignature, providedSignature))
-            {
-                throw new UnauthorizedAccessException($"Security violation: Context handle '{contextHandle}' signature verification failed (tampered handle).");
-            }
-
-            var normalizedTenant = string.IsNullOrEmpty(tenantId) ? "default" : tenantId;
-            if (!handleTenant.Equals(normalizedTenant, StringComparison.OrdinalIgnoreCase))
-            {
-                throw new UnauthorizedAccessException($"Tenant isolation violation: Context belongs to tenant '{handleTenant}', not '{normalizedTenant}'.");
-            }
+            var handleTenant = VerifyHandleAndTenant(tenantId, contextHandle);
 
             var entry = await _store.TryGetAsync(contextHandle, handleTenant).ConfigureAwait(false);
             if (entry == null || entry.Data == null) return default(T);
@@ -254,9 +309,130 @@ namespace UCCP.Runtime.Context
             return DefaultContextCompressor.Instance.Compress(rawPayload, effective);
         }
 
-        private string ComputeSignature(string rawData)
+        private string IssueHandle(string tenantId, string id)
         {
-            using (var hmac = new HMACSHA256(_hmacSecret))
+            var keyId = _keyRing.CurrentKeyId;
+            var signingKey = _keyRing.GetSigningKey();
+
+            if (string.IsNullOrEmpty(keyId))
+            {
+                return $"{HandlePrefix}:{tenantId}:{id}:{ComputeSignature(signingKey, $"{tenantId}:{id}")}";
+            }
+
+            var payload = CryptoUtilities.ToBase64Url(Encoding.UTF8.GetBytes($"{tenantId}:{id}"));
+            var signed = $"{HandlePrefix}:{V2Marker}:{keyId}:{payload}";
+            return signed + "." + ComputeSignature(signingKey, signed);
+        }
+
+        /// <summary>
+        /// Verifies format and signature (v1 or v2), then enforces tenant isolation. Returns the tenant embedded in the handle.
+        /// </summary>
+        private string VerifyHandleAndTenant(string tenantId, string contextHandle)
+        {
+            var handleTenant = VerifyHandle(contextHandle);
+
+            var normalizedTenant = string.IsNullOrEmpty(tenantId) ? "default" : tenantId;
+            if (!handleTenant.Equals(normalizedTenant, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new UnauthorizedAccessException($"Tenant isolation violation: Context belongs to tenant '{handleTenant}', not '{normalizedTenant}'.");
+            }
+
+            return handleTenant;
+        }
+
+        private string VerifyHandle(string contextHandle)
+        {
+            if (contextHandle.Length > MaxHandleLength)
+            {
+                throw new ArgumentException("Invalid context handle format.", nameof(contextHandle));
+            }
+
+            var parts = contextHandle.Split(':');
+            if (parts.Length != 4 || parts[0] != HandlePrefix)
+            {
+                throw new ArgumentException("Invalid context handle format.", nameof(contextHandle));
+            }
+
+            // v2 handles carry a '.'-separated MAC; legacy v1 MACs are base64url and never contain '.'.
+            if (parts[1] == V2Marker && parts[3].IndexOf('.') >= 0)
+            {
+                return VerifyV2Handle(contextHandle, parts[2], parts[3]);
+            }
+
+            return VerifyV1Handle(contextHandle, parts[1], parts[2], parts[3]);
+        }
+
+        private string VerifyV1Handle(string contextHandle, string handleTenant, string handleId, string providedSignature)
+        {
+            var signedData = $"{handleTenant}:{handleId}";
+            bool matched = false;
+
+            // Evaluate every candidate key without early exit so timing does not reveal which key matched.
+            foreach (var key in _keyRing.GetLegacyVerificationKeys() ?? Array.Empty<byte[]>())
+            {
+                if (key == null || key.Length == 0) continue;
+                matched |= CryptoUtilities.FixedTimeEquals(ComputeSignature(key, signedData), providedSignature);
+            }
+
+            if (!matched)
+            {
+                throw new UnauthorizedAccessException($"Security violation: Context handle '{contextHandle}' signature verification failed (tampered handle).");
+            }
+
+            return handleTenant;
+        }
+
+        private string VerifyV2Handle(string contextHandle, string keyId, string payloadAndMac)
+        {
+            int dot = payloadAndMac.LastIndexOf('.');
+            var payload = payloadAndMac.Substring(0, dot);
+            var providedMac = payloadAndMac.Substring(dot + 1);
+
+            if (!ContextHandleKey.IsValidKeyId(keyId) || payload.Length == 0 || payload.IndexOf('.') >= 0 || providedMac.Length != MacLength)
+            {
+                throw new ArgumentException("Invalid context handle format.", nameof(contextHandle));
+            }
+
+            byte[] key;
+            if (!_keyRing.TryGetVerificationKey(keyId, out key) || key == null || key.Length == 0)
+            {
+                throw new UnauthorizedAccessException("Security violation: Context handle signing key is unknown or retired.");
+            }
+
+            var signed = $"{HandlePrefix}:{V2Marker}:{keyId}:{payload}";
+            if (!CryptoUtilities.FixedTimeEquals(ComputeSignature(key, signed), providedMac))
+            {
+                throw new UnauthorizedAccessException("Security violation: Context handle signature verification failed (tampered handle).");
+            }
+
+            byte[] decoded;
+            if (!CryptoUtilities.TryFromBase64Url(payload, out decoded))
+            {
+                throw new ArgumentException("Invalid context handle format.", nameof(contextHandle));
+            }
+
+            string text;
+            try
+            {
+                text = new UTF8Encoding(false, true).GetString(decoded);
+            }
+            catch (ArgumentException)
+            {
+                throw new ArgumentException("Invalid context handle format.", nameof(contextHandle));
+            }
+
+            var segments = text.Split(':');
+            if (segments.Length != 2 || segments[0].Length == 0 || segments[1].Length == 0)
+            {
+                throw new ArgumentException("Invalid context handle format.", nameof(contextHandle));
+            }
+
+            return segments[0];
+        }
+
+        private static string ComputeSignature(byte[] key, string rawData)
+        {
+            using (var hmac = new HMACSHA256(key))
             {
                 return CryptoUtilities.ToBase64Url(hmac.ComputeHash(Encoding.UTF8.GetBytes(rawData)));
             }

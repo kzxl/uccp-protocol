@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Security.Claims;
 using System.Threading;
 using System.Threading.Tasks;
@@ -7,6 +8,8 @@ using Newtonsoft.Json.Linq;
 using UCCP.Core.Contracts.Descriptors;
 using UCCP.Core.Contracts.Envelopes;
 using UCCP.Core.Contracts.Execution;
+using UCCP.Runtime.Approval;
+using UCCP.Runtime.Context;
 using UCCP.Runtime.Registry;
 
 namespace UCCP.Adapters.Mcp
@@ -16,13 +19,40 @@ namespace UCCP.Adapters.Mcp
         private const int DefaultSearchResults = 10;
         private const int MaxSearchResults = 50;
 
+        /// <summary>URI prefix of context handle resources.</summary>
+        public const string ContextResourcePrefix = "uccp://context/";
+
+        /// <summary>JSON-RPC error code returned when the caller is not authenticated for a resource operation.</summary>
+        public const int UnauthorizedErrorCode = -32001;
+
+        /// <summary>JSON-RPC error code returned for unknown, expired, forged or foreign resources (deliberately indistinguishable).</summary>
+        public const int ResourceNotFoundErrorCode = -32002;
+
         private readonly IUccpRuntime _runtime;
         private readonly InMemoryCapabilityRegistry _registry;
+        private readonly McpServerOptions _options;
 
         public McpServerDispatcher(IUccpRuntime runtime, InMemoryCapabilityRegistry registry)
+            : this(runtime, registry, null)
+        {
+        }
+
+        /// <summary>v2.1 constructor. Supplying <see cref="McpServerOptions.ContextEngine"/> enables <c>resources/*</c>.</summary>
+        public McpServerDispatcher(IUccpRuntime runtime, InMemoryCapabilityRegistry registry, McpServerOptions options)
         {
             _runtime = runtime ?? throw new ArgumentNullException(nameof(runtime));
             _registry = registry ?? throw new ArgumentNullException(nameof(registry));
+            _options = options ?? new McpServerOptions();
+        }
+
+        public McpServerOptions Options
+        {
+            get { return _options; }
+        }
+
+        private bool ResourcesEnabled
+        {
+            get { return _options.ContextEngine != null; }
         }
 
         public async Task<McpResponse> DispatchAsync(
@@ -42,6 +72,33 @@ namespace UCCP.Adapters.Mcp
             {
                 switch (request.Method)
                 {
+                    case "initialize":
+                        return new McpResponse
+                        {
+                            Id = request.Id,
+                            Result = HandleInitialize(request.Params)
+                        };
+
+                    case "resources/list":
+                        if (!ResourcesEnabled) return MethodNotFound(request);
+                        return new McpResponse
+                        {
+                            Id = request.Id,
+                            Result = new JObject { ["resources"] = new JArray() }
+                        };
+
+                    case "resources/templates/list":
+                        if (!ResourcesEnabled) return MethodNotFound(request);
+                        return new McpResponse
+                        {
+                            Id = request.Id,
+                            Result = new JObject { ["resourceTemplates"] = new JArray(BuildContextTemplate()) }
+                        };
+
+                    case "resources/read":
+                        if (!ResourcesEnabled) return MethodNotFound(request);
+                        return await HandleResourcesReadAsync(request, principal, cancellationToken).ConfigureAwait(false);
+
                     case "tools/list":
                         var tools = await HandleToolsListAsync(principal).ConfigureAwait(false);
                         return new McpResponse
@@ -59,11 +116,7 @@ namespace UCCP.Adapters.Mcp
                         };
 
                     default:
-                        return new McpResponse
-                        {
-                            Id = request.Id,
-                            Error = new McpError { Code = -32601, Message = $"Method not found: {request.Method}" }
-                        };
+                        return MethodNotFound(request);
                 }
             }
             catch (Exception ex)
@@ -291,29 +344,185 @@ namespace UCCP.Adapters.Mcp
         }
 
         /// <summary>
-        /// Mirrors the registry discovery filter: a capability restricted to roles the caller does not hold is reported
-        /// as not found by stage 3, so schema hydration cannot be used to enumerate hidden capabilities.
+        /// Uses the registry discovery filter (shared <c>CapabilityVisibility</c> helper): a capability whose roles or
+        /// permissions the caller does not satisfy is reported as not found by stage 3, so schema hydration cannot be
+        /// used to enumerate hidden capabilities.
         /// </summary>
-        private static bool IsVisibleTo(CapabilityDescriptor descriptor, ClaimsPrincipal principal)
+        private bool IsVisibleTo(CapabilityDescriptor descriptor, ClaimsPrincipal principal)
         {
-            var roles = descriptor.Security?.RequiredRoles;
-            var perms = descriptor.Security?.RequiredPermissions;
-            bool hasRoles = roles != null && roles.Count > 0;
-            bool hasPerms = perms != null && perms.Count > 0;
+            return _registry.IsVisibleTo(descriptor, principal);
+        }
 
-            if (!hasRoles && !hasPerms) return true;
-            if (principal == null) return false;
-
-            if (hasRoles)
+        private static McpResponse MethodNotFound(McpRequest request)
+        {
+            return new McpResponse
             {
-                foreach (var role in roles)
-                {
-                    if (principal.IsInRole(role)) return true;
-                }
-                return false;
+                Id = request.Id,
+                Error = new McpError { Code = -32601, Message = $"Method not found: {request.Method}" }
+            };
+        }
+
+        private static McpResponse Fail(McpRequest request, int code, string message)
+        {
+            return new McpResponse
+            {
+                Id = request.Id,
+                Error = new McpError { Code = code, Message = message }
+            };
+        }
+
+        private JObject HandleInitialize(JObject parameters)
+        {
+            var supported = (_options.SupportedProtocolVersions ?? new List<string>())
+                .Where(v => !string.IsNullOrEmpty(v))
+                .ToList();
+            var fallback = supported.Count > 0 ? supported[0] : McpServerOptions.DefaultProtocolVersion;
+
+            var requested = parameters != null ? parameters["protocolVersion"] : null;
+            var requestedText = requested != null && requested.Type == JTokenType.String ? requested.ToString() : null;
+            var negotiated = requestedText != null && supported.Contains(requestedText, StringComparer.Ordinal)
+                ? requestedText
+                : fallback;
+
+            var capabilities = new JObject
+            {
+                ["tools"] = new JObject { ["listChanged"] = false }
+            };
+
+            if (ResourcesEnabled)
+            {
+                capabilities["resources"] = new JObject { ["subscribe"] = false, ["listChanged"] = false };
             }
 
-            return true;
+            var result = new JObject
+            {
+                ["protocolVersion"] = negotiated,
+                ["capabilities"] = capabilities,
+                ["serverInfo"] = new JObject
+                {
+                    ["name"] = _options.ServerName ?? "uccp",
+                    ["version"] = _options.ServerVersion ?? "2.1.0"
+                }
+            };
+
+            if (!string.IsNullOrEmpty(_options.Instructions)) result["instructions"] = _options.Instructions;
+            return result;
+        }
+
+        private static JObject BuildContextTemplate()
+        {
+            return new JObject
+            {
+                ["uriTemplate"] = ContextResourcePrefix + "{handle}",
+                ["name"] = "uccp-context",
+                ["description"] = "Context handle produced by a capability call. Readable only by the issuing principal within its tenant until the handle expires.",
+                ["mimeType"] = "application/json"
+            };
+        }
+
+        /// <summary>
+        /// Resolves <c>uccp://context/{handle}</c>. The tenant always comes from the authenticated principal (never from
+        /// the URI); signature, tenant, owner and TTL are verified, and every failure maps to the same not-found error so
+        /// the endpoint cannot be used as a handle oracle.
+        /// </summary>
+        private async Task<McpResponse> HandleResourcesReadAsync(
+            McpRequest request,
+            ClaimsPrincipal principal,
+            CancellationToken cancellationToken)
+        {
+            var uriToken = request.Params != null ? request.Params["uri"] : null;
+            var uri = uriToken != null && uriToken.Type == JTokenType.String ? uriToken.ToString() : null;
+            if (string.IsNullOrEmpty(uri) || !uri.StartsWith(ContextResourcePrefix, StringComparison.Ordinal))
+            {
+                return Fail(request, -32602, $"Invalid params: 'uri' must start with '{ContextResourcePrefix}'.");
+            }
+
+            if (principal == null || principal.Identity == null || !principal.Identity.IsAuthenticated)
+            {
+                return Fail(request, UnauthorizedErrorCode, "Unauthorized: resources/read requires an authenticated principal.");
+            }
+
+            string handle;
+            try
+            {
+                handle = Uri.UnescapeDataString(uri.Substring(ContextResourcePrefix.Length));
+            }
+            catch (UriFormatException)
+            {
+                return Fail(request, ResourceNotFoundErrorCode, "Resource not found.");
+            }
+
+            if (string.IsNullOrEmpty(handle))
+            {
+                return Fail(request, ResourceNotFoundErrorCode, "Resource not found.");
+            }
+
+            var tenantId = principal.FindFirst(_options.TenantClaimType ?? "tenant_id")?.Value;
+            if (string.IsNullOrEmpty(tenantId)) tenantId = "default";
+
+            JToken content;
+            try
+            {
+                content = await ResolveResourceAsync(tenantId, principal, handle, cancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex) when (ex is ArgumentException || ex is UnauthorizedAccessException || ex is FormatException || ex is Newtonsoft.Json.JsonException)
+            {
+                content = null;
+            }
+
+            if (content == null)
+            {
+                return Fail(request, ResourceNotFoundErrorCode, "Resource not found.");
+            }
+
+            var text = content.ToString(Newtonsoft.Json.Formatting.None);
+            if (_options.MaxResourceChars > 0 && text.Length > _options.MaxResourceChars)
+            {
+                return Fail(request, -32603, "Resource exceeds the maximum readable size.");
+            }
+
+            return new McpResponse
+            {
+                Id = request.Id,
+                Result = new JObject
+                {
+                    ["contents"] = new JArray(new JObject
+                    {
+                        ["uri"] = uri,
+                        ["mimeType"] = "application/json",
+                        ["text"] = text
+                    })
+                }
+            };
+        }
+
+        private async Task<JToken> ResolveResourceAsync(string tenantId, ClaimsPrincipal principal, string handle, CancellationToken cancellationToken)
+        {
+            var bound = _options.ContextEngine as IPrincipalBoundContextEngine;
+            if (bound != null)
+            {
+                var actorId = ApprovalManager.GetActorId(principal);
+                if (principal != null
+                    && principal.Identity?.IsAuthenticated == true
+                    && string.Equals(actorId, "anonymous", StringComparison.Ordinal))
+                {
+                    return null;
+                }
+
+                var entry = await bound
+                    .ResolveEntryForOwnerAsync(tenantId, actorId, handle, cancellationToken)
+                    .ConfigureAwait(false);
+
+                // Defense in depth: re-check expiry even if a custom store forgot to.
+                if (entry == null || entry.IsExpired(DateTime.UtcNow) || entry.Data == null) return null;
+                return entry.Data as JToken ?? JToken.FromObject(entry.Data);
+            }
+
+            return await _options.ContextEngine.ResolveContextAsync<JToken>(tenantId, handle).ConfigureAwait(false);
         }
     }
 }

@@ -3,6 +3,7 @@
     <Project Path="src/UCCP.Adapters.InProc/UCCP.Adapters.InProc.csproj" />
     <Project Path="src/UCCP.Adapters.Mcp/UCCP.Adapters.Mcp.csproj" />
     <Project Path="src/UCCP.Core/UCCP.Core.csproj" />
+    <Project Path="src/UCCP.Extensions.DependencyInjection/UCCP.Extensions.DependencyInjection.csproj" />
     <Project Path="src/UCCP.Runtime/UCCP.Runtime.csproj" />
     <Project Path="src/UCCP.Storage.SqlServer/UCCP.Storage.SqlServer.csproj" />
   </Folder>

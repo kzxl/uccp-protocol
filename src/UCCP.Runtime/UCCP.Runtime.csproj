@@ -1,12 +1,17 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>netstandard2.0</TargetFramework>
+    <TargetFrameworks>netstandard2.0;net8.0;net9.0</TargetFrameworks>
     <PackageId>UCCP.Runtime</PackageId>
-    <Description>Hardened UCCP execution runtime with scoped idempotency, declarative ABAC, JSON Schema validation (ReDoS-safe), HITL approval manager, middleware pipeline, and persisted DAG saga runner.</Description>
-    <PackageTags>uccp;runtime;abac;saga;approval;json-schema;dotnet</PackageTags>
+    <Description>Hardened UCCP execution runtime with scoped idempotency, declarative ABAC, JSON Schema validation (ReDoS-safe), HITL approval manager, middleware pipeline, rotating context handle keys, OpenTelemetry-compatible diagnostics, and persisted DAG saga runner.</Description>
+    <PackageTags>uccp;runtime;abac;saga;approval;json-schema;opentelemetry;dotnet</PackageTags>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\UCCP.Core\UCCP.Core.csproj" />
     <PackageReference Include="Newtonsoft.Json" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="UCCP.Adapters.Mcp" />
+    <InternalsVisibleTo Include="UCCP.Extensions.DependencyInjection" />
+    <InternalsVisibleTo Include="UCCP.Tests" />
   </ItemGroup>
 </Project>

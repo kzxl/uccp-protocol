@@ -15,7 +15,10 @@ using UCCP.Core.Contracts.Execution;
 using UCCP.Core.Contracts.Security;
 using UCCP.Core.Contracts.Storage;
 using UCCP.Runtime.Approval;
+using UCCP.Runtime.Context;
+using UCCP.Runtime.Diagnostics;
 using UCCP.Runtime.Registry;
+using UCCP.Runtime.Security;
 using UCCP.Runtime.Storage;
 using UCCP.Runtime.Validation;
 
@@ -118,13 +121,43 @@ namespace UCCP.Runtime
             get { return _middleware; }
         }
 
-        public Task<UccpResponseEnvelope> ExecuteAsync(
+        public async Task<UccpResponseEnvelope> ExecuteAsync(
             UccpRequestEnvelope request,
             ClaimsPrincipal principal = null,
             CancellationToken cancellationToken = default(CancellationToken))
         {
             if (request != null) ResetReservedItems(request);
-            return _pipeline(request, principal, cancellationToken);
+
+            using (var scope = UccpDiagnostics.StartExecution(GetMetricCapabilityTag(request)))
+            {
+                UccpResponseEnvelope response;
+                try
+                {
+                    response = await _pipeline(request, principal, cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    scope.Complete(null);
+                    throw;
+                }
+
+                scope.Complete(response != null ? response.Status : (ExecutionStatus?)null);
+                return response;
+            }
+        }
+
+        /// <summary>Only canonical registered capability identifiers become tag values, preventing case-permutation cardinality inflation.</summary>
+        private string GetMetricCapabilityTag(UccpRequestEnvelope request)
+        {
+            var capabilityId = request != null ? request.CapabilityId : null;
+            if (string.IsNullOrEmpty(capabilityId)
+                || !_registry.TryGetDescriptor(capabilityId, out var descriptor)
+                || _registry.GetExecutor(descriptor.Id) == null)
+            {
+                return UccpDiagnostics.UnregisteredCapability;
+            }
+
+            return descriptor.Id;
         }
 
         #region Approval flow
@@ -259,7 +292,7 @@ namespace UCCP.Runtime
                     }
                 }
 
-                executed = await InvokeExecutorAsync(request, prep.Descriptor, prep.Executor, prep.ExecContext, prep.PolicyDecision, response, cancellationToken).ConfigureAwait(false);
+                executed = await InvokeExecutorAsync(request, prep.Descriptor, prep.Executor, prep.ExecContext, prep.PolicyDecision, principal, response, cancellationToken).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -308,11 +341,26 @@ namespace UCCP.Runtime
             public ApprovalTicket VerifiedTicket { get; set; }
         }
 
-        private static string BuildScopedIdempotencyKey(string tenantId, string capabilityId, ClaimsPrincipal principal, string rawKey)
+        /// <summary>Maximum length (UTF-16 code units) of a scoped idempotency key kept in readable form; matches <c>NVARCHAR(200)</c>.</summary>
+        internal const int MaxReadableIdempotencyKeyLength = 200;
+
+        /// <summary>Domain-separation prefix hashed in front of oversized scoped keys.</summary>
+        internal const string IdempotencyHashDomain = "uccp:v2.1:idem:";
+
+        /// <summary>
+        /// Builds <c>{tenant}:{capability}:{actor}:{rawKey}</c>. Keys of at most 200 characters are returned unchanged
+        /// (v2.0-compatible); longer keys become <c>"sha256:" + lowercaseHex(SHA256("uccp:v2.1:idem:" + scopedKey))</c>
+        /// (71 characters), so persisted keys are never truncated and distinct scopes never collide.
+        /// </summary>
+        internal static string BuildScopedIdempotencyKey(string tenantId, string capabilityId, ClaimsPrincipal principal, string rawKey)
         {
             var tenant = string.IsNullOrEmpty(tenantId) ? "default" : tenantId;
             var actor = ApprovalManager.GetActorId(principal);
-            return $"{tenant}:{capabilityId}:{actor}:{rawKey}";
+            var scoped = $"{tenant}:{capabilityId}:{actor}:{rawKey}";
+
+            if (scoped.Length <= MaxReadableIdempotencyKeyLength) return scoped;
+
+            return "sha256:" + CryptoUtilities.Sha256Hex(IdempotencyHashDomain + scoped);
         }
 
         /// <summary>Runs resolution, validation, approval verification, context hydration, and ABAC policy.</summary>
@@ -416,10 +464,12 @@ namespace UCCP.Runtime
                     response.Summary = $"[SUSPENDED] {policyDecision.DenialReason} Generated ticket: {ticketId}";
                     response.ContextHandle = ticketId;
                     response.ApprovalTicketId = ticketId;
+                    UccpDiagnostics.RecordPendingApproval(descriptor.Id);
                     return null;
                 }
 
                 SetError(response, policyDecision.RemediationCode ?? "UCCP_403_FORBIDDEN", "AUTHORIZATION", policyDecision.DenialReason);
+                UccpDiagnostics.RecordPolicyDenial(descriptor.Id);
                 return null;
             }
 
@@ -439,6 +489,7 @@ namespace UCCP.Runtime
             ICapabilityExecutor executor,
             ExecutionContextData execContext,
             PolicyDecision policyDecision,
+            ClaimsPrincipal principal,
             UccpResponseEnvelope response,
             CancellationToken cancellationToken)
         {
@@ -480,10 +531,18 @@ namespace UCCP.Runtime
                             ? RedactContextPayload(result.RawContextPayload, policyDecision.MaskedFields)
                             : result.RawContextPayload;
 
-                        var handle = await _contextEngine.StoreContextAsync(
-                            execContext.TenantId,
-                            payloadToStore,
-                            _contextHandleTtl).ConfigureAwait(false);
+                        // v2.1: bind the handle to the issuing actor when the engine supports it.
+                        var boundEngine = _contextEngine as IPrincipalBoundContextEngine;
+                        var handle = boundEngine != null
+                            ? await boundEngine.StoreOwnedContextAsync(
+                                execContext.TenantId,
+                                ApprovalManager.GetActorId(principal),
+                                payloadToStore,
+                                _contextHandleTtl).ConfigureAwait(false)
+                            : await _contextEngine.StoreContextAsync(
+                                execContext.TenantId,
+                                payloadToStore,
+                                _contextHandleTtl).ConfigureAwait(false);
 
                         response.ContextHandle = handle;
 

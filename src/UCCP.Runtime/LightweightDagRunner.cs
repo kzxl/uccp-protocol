@@ -8,6 +8,7 @@ using UCCP.Core.Contracts.Context;
 using UCCP.Core.Contracts.Execution;
 using UCCP.Core.Contracts.Storage;
 using UCCP.Core.Contracts.Workflow;
+using UCCP.Runtime.Diagnostics;
 using UCCP.Runtime.Registry;
 using UCCP.Runtime.Storage;
 
@@ -282,6 +283,7 @@ namespace UCCP.Runtime.Workflow
                 state.Status = SagaStatus.Completed;
                 state.ErrorMessage = null;
                 await TrySaveAsync(state).ConfigureAwait(false);
+                UccpDiagnostics.RecordSaga(workflow.WorkflowId, SagaStatus.Completed);
 
                 return BuildFinalResult(workflow, stepResults);
             }
@@ -407,6 +409,7 @@ namespace UCCP.Runtime.Workflow
 
             state.Status = allSucceeded ? SagaStatus.Compensated : SagaStatus.Failed;
             await TrySaveAsync(state).ConfigureAwait(false);
+            UccpDiagnostics.RecordSaga(workflow.WorkflowId, state.Status);
             return allSucceeded;
         }
 

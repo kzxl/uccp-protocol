@@ -8,6 +8,7 @@ using System.Threading.Tasks;
 using UCCP.Core.Contracts.Attributes;
 using UCCP.Core.Contracts.Descriptors;
 using UCCP.Core.Contracts.Execution;
+using UCCP.Runtime.Security;
 
 namespace UCCP.Runtime.Registry
 {
@@ -18,6 +19,12 @@ namespace UCCP.Runtime.Registry
 
         private readonly ConcurrentDictionary<string, ICapabilityExecutor> _executors =
             new ConcurrentDictionary<string, ICapabilityExecutor>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// Claim type evaluated for <see cref="SecurityMetadata.RequiredPermissions"/> during discovery. Keep it equal to
+        /// <see cref="AbacPolicyOptions.PermissionClaimType"/> so discovery and execution agree. Defaults to <c>permission</c>.
+        /// </summary>
+        public string PermissionClaimType { get; set; } = CapabilityVisibility.DefaultPermissionClaimType;
 
         public void Register(CapabilityDescriptor descriptor, ICapabilityExecutor executor)
         {
@@ -79,6 +86,14 @@ namespace UCCP.Runtime.Registry
             if (string.IsNullOrEmpty(capabilityId)) return null;
             _executors.TryGetValue(capabilityId, out var executor);
             return executor;
+        }
+
+        /// <summary>Returns the registered descriptor using its canonical identifier, or false if unregistered.</summary>
+        public bool TryGetDescriptor(string capabilityId, out CapabilityDescriptor descriptor)
+        {
+            descriptor = null;
+            if (string.IsNullOrEmpty(capabilityId)) return false;
+            return _descriptors.TryGetValue(capabilityId, out descriptor);
         }
 
         public Task<IReadOnlyList<DomainSummary>> GetDomainsAsync(ClaimsPrincipal principal = null)
@@ -161,28 +176,20 @@ namespace UCCP.Runtime.Registry
             return score;
         }
 
-        private static IEnumerable<CapabilityDescriptor> FilterByPrincipal(
+        /// <summary>
+        /// Returns true when <paramref name="principal"/> may discover <paramref name="descriptor"/>, using
+        /// <see cref="CapabilityVisibility"/> with this registry's <see cref="PermissionClaimType"/>.
+        /// </summary>
+        public bool IsVisibleTo(CapabilityDescriptor descriptor, ClaimsPrincipal principal)
+        {
+            return CapabilityVisibility.IsVisibleTo(descriptor, principal, PermissionClaimType);
+        }
+
+        private IEnumerable<CapabilityDescriptor> FilterByPrincipal(
             IEnumerable<CapabilityDescriptor> list,
             ClaimsPrincipal principal)
         {
-            return list.Where(c =>
-            {
-                var roles = c.Security?.RequiredRoles;
-                var perms = c.Security?.RequiredPermissions;
-                bool hasRoles = roles != null && roles.Count > 0;
-                bool hasPerms = perms != null && perms.Count > 0;
-
-                if (!hasRoles && !hasPerms)
-                    return true;
-
-                if (principal == null)
-                    return false;
-
-                if (hasRoles && !roles.Any(role => principal.IsInRole(role)))
-                    return false;
-
-                return true;
-            });
+            return list.Where(c => IsVisibleTo(c, principal));
         }
     }
 }

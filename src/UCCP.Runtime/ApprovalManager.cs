@@ -344,7 +344,29 @@ namespace UCCP.Runtime.Approval
 
         internal static string GetActorId(ClaimsPrincipal principal)
         {
-            return principal?.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? principal?.Identity?.Name ?? "anonymous";
+            if (principal == null) return "anonymous";
+
+            string[] claimTypes =
+            {
+                ClaimTypes.NameIdentifier,
+                "sub",
+                "oid",
+                "http://schemas.microsoft.com/identity/claims/objectidentifier",
+                "client_id"
+            };
+
+            foreach (var claimType in claimTypes)
+            {
+                var value = principal.FindFirst(claimType)?.Value;
+                if (!string.IsNullOrWhiteSpace(value)) return value.Trim();
+            }
+
+            if (!string.IsNullOrWhiteSpace(principal.Identity?.Name))
+            {
+                return principal.Identity.Name.Trim();
+            }
+
+            return "anonymous";
         }
     }
 }

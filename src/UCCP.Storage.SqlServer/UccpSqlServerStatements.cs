@@ -113,6 +113,33 @@ END;");
 
             SchemaStatements = ddl.AsReadOnly();
 
+            ContextHandleTable = Qualify(effective, "ContextHandle");
+
+            // v2.1 table, kept in a separate list so the v2.0 SchemaStatements contract is unchanged.
+            var contextDdl = new List<string>
+            {
+                $@"IF OBJECT_ID(N'{ContextHandleTable}', N'U') IS NULL
+BEGIN
+    CREATE TABLE {ContextHandleTable} (
+        [HandleHash] CHAR(64) NOT NULL,
+        [TenantId] NVARCHAR(200) NOT NULL,
+        [OwnerId] NVARCHAR(200) NULL,
+        [PayloadJson] NVARCHAR(MAX) NULL,
+        [CreatedUtc] DATETIME2(7) NOT NULL,
+        [ExpiresUtc] DATETIME2(7) NOT NULL,
+        CONSTRAINT [PK_{prefix}ContextHandle] PRIMARY KEY CLUSTERED ([HandleHash])
+    );
+END;",
+                CreateIndex(ContextHandleTable, $"IX_{prefix}ContextHandle_Tenant_ExpiresUtc", "[TenantId], [ExpiresUtc]"),
+                CreateIndex(ContextHandleTable, $"IX_{prefix}ContextHandle_ExpiresUtc", "[ExpiresUtc]")
+            };
+
+            ContextHandleSchemaStatements = contextDdl.AsReadOnly();
+
+            var all = new List<string>(ddl);
+            all.AddRange(contextDdl);
+            AllSchemaStatements = all.AsReadOnly();
+
             #endregion
 
             #region Idempotency
@@ -196,6 +223,21 @@ COMMIT TRANSACTION;";
             SagaStateSelect = $"SELECT [StateJson] FROM {SagaStateTable} WHERE [SagaId] = @SagaId;";
 
             #endregion
+
+            #region Context handles
+
+            ContextHandleInsert = $@"INSERT INTO {ContextHandleTable} ([HandleHash], [TenantId], [OwnerId], [PayloadJson], [CreatedUtc], [ExpiresUtc])
+VALUES (@HandleHash, @TenantId, @OwnerId, @PayloadJson, @CreatedUtc, @ExpiresUtc);";
+
+            ContextHandleSelect = $@"SELECT [TenantId], [OwnerId], [PayloadJson], [CreatedUtc], [ExpiresUtc]
+FROM {ContextHandleTable}
+WHERE [HandleHash] = @HandleHash AND [TenantId] = @TenantId AND [ExpiresUtc] >= @NowUtc;";
+
+            ContextHandleDelete = $"DELETE FROM {ContextHandleTable} WHERE [HandleHash] = @HandleHash AND [TenantId] = @TenantId;";
+
+            ContextHandlePrune = $"DELETE TOP (@BatchSize) FROM {ContextHandleTable} WHERE [ExpiresUtc] < @CutoffUtc;";
+
+            #endregion
         }
 
         public string Schema { get; }
@@ -222,6 +264,25 @@ COMMIT TRANSACTION;";
 
         public string SagaStateUpsert { get; }
         public string SagaStateSelect { get; }
+
+        /// <summary>Context handle table (v2.1).</summary>
+        public string ContextHandleTable { get; }
+
+        /// <summary>Idempotent DDL for the v2.1 context handle table and its indexes.</summary>
+        public IReadOnlyList<string> ContextHandleSchemaStatements { get; }
+
+        /// <summary><see cref="SchemaStatements"/> followed by <see cref="ContextHandleSchemaStatements"/>.</summary>
+        public IReadOnlyList<string> AllSchemaStatements { get; }
+
+        public string ContextHandleInsert { get; }
+
+        /// <summary>Tenant-filtered, expiry-filtered lookup by handle hash.</summary>
+        public string ContextHandleSelect { get; }
+
+        public string ContextHandleDelete { get; }
+
+        /// <summary>Chunked delete of rows expired before <c>@CutoffUtc</c>, at most <c>@BatchSize</c> rows per statement.</summary>
+        public string ContextHandlePrune { get; }
 
         private static string Qualify(SqlServerStoreOptions options, string table)
         {
