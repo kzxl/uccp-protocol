@@ -41,33 +41,7 @@ namespace UCCP.Runtime.Registry
                 if (capAttr == null) continue;
 
                 var secAttr = type.GetCustomAttribute<UccpSecurityAttribute>();
-
-                var descriptor = new CapabilityDescriptor
-                {
-                    Id = capAttr.Id,
-                    Name = capAttr.Name ?? capAttr.Id,
-                    Domain = capAttr.Domain ?? "common",
-                    Subdomain = capAttr.Subdomain,
-                    Description = capAttr.Description,
-                    Action = capAttr.Action,
-                    Idempotent = capAttr.Idempotent,
-                    TimeoutMs = capAttr.TimeoutMs,
-                    Tags = capAttr.Tags != null ? new List<string>(capAttr.Tags) : new List<string>()
-                };
-
-                if (secAttr != null)
-                {
-                    descriptor.Security.RequiredRoles = secAttr.RequiredRoles != null
-                        ? new List<string>(secAttr.RequiredRoles)
-                        : new List<string>();
-
-                    descriptor.Security.RequiredPermissions = secAttr.RequiredPermissions != null
-                        ? new List<string>(secAttr.RequiredPermissions)
-                        : new List<string>();
-
-                    descriptor.Security.HumanApprovalRequired = secAttr.HumanApprovalRequired;
-                    descriptor.Security.RequiresAuditLog = secAttr.RequiresAuditLog;
-                }
+                var descriptor = CapabilityScanner.BuildDescriptor(capAttr, secAttr);
 
                 ICapabilityExecutor executor;
                 if (resolver != null)
@@ -83,6 +57,15 @@ namespace UCCP.Runtime.Registry
             }
         }
 
+        /// <summary>
+        /// Registers every <see cref="UccpCapabilityAttribute"/>-annotated method of <paramref name="service"/>
+        /// via <see cref="CapabilityScanner"/>. Returns the registered descriptors.
+        /// </summary>
+        public IReadOnlyList<CapabilityDescriptor> RegisterService(object service)
+        {
+            return CapabilityScanner.RegisterAll(this, service);
+        }
+
         public Task<CapabilityDescriptor> GetDescriptorAsync(string capabilityId)
         {
             if (string.IsNullOrEmpty(capabilityId)) return Task.FromResult<CapabilityDescriptor>(null);
@@ -93,6 +76,7 @@ namespace UCCP.Runtime.Registry
 
         public ICapabilityExecutor GetExecutor(string capabilityId)
         {
+            if (string.IsNullOrEmpty(capabilityId)) return null;
             _executors.TryGetValue(capabilityId, out var executor);
             return executor;
         }
@@ -181,14 +165,23 @@ namespace UCCP.Runtime.Registry
             IEnumerable<CapabilityDescriptor> list,
             ClaimsPrincipal principal)
         {
-            if (principal == null) return list;
-
             return list.Where(c =>
             {
-                if (c.Security.RequiredRoles == null || c.Security.RequiredRoles.Count == 0)
+                var roles = c.Security?.RequiredRoles;
+                var perms = c.Security?.RequiredPermissions;
+                bool hasRoles = roles != null && roles.Count > 0;
+                bool hasPerms = perms != null && perms.Count > 0;
+
+                if (!hasRoles && !hasPerms)
                     return true;
 
-                return c.Security.RequiredRoles.Any(role => principal.IsInRole(role));
+                if (principal == null)
+                    return false;
+
+                if (hasRoles && !roles.Any(role => principal.IsInRole(role)))
+                    return false;
+
+                return true;
             });
         }
     }

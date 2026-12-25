@@ -26,7 +26,7 @@ graph TD
         Kernel["Registry + Policy + Context Engine + Execution Runtime"]
     end
 
-    subgraph DomainServices ["Enterprise Services (MDS / MOP)"]
+    subgraph DomainServices ["Enterprise Services (Inventory / Production)"]
         ServiceInv["MaterialStockInAppService"]
         ServicePur["PurchasingAppService"]
     end

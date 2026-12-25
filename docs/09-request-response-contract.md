@@ -147,7 +147,7 @@ To decouple the physical wire transmission from execution governance and domain 
     "ticketId": 10042,
     "status": "Approved",
     "approvedAt": "2026-11-09T11:27:00Z",
-    "approvedBy": "phong.vo",
+    "approvedBy": "approver.alice",
     "inventoryBalanceDelta": 450.0
   }
 }
